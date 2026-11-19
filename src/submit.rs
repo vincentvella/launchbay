@@ -314,11 +314,30 @@ mod tests {
         (base, calls, rt)
     }
 
+    /// A fresh RSA key per test run, so no private key (however throwaway) lives in the repo.
+    fn test_key() -> &'static str {
+        static KEY: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+        KEY.get_or_init(|| {
+            let out = Command::new("openssl")
+                .args([
+                    "genpkey",
+                    "-algorithm",
+                    "RSA",
+                    "-pkeyopt",
+                    "rsa_keygen_bits:2048",
+                ])
+                .output()
+                .expect("openssl is needed to generate the test key");
+            assert!(out.status.success(), "openssl genpkey failed");
+            String::from_utf8(out.stdout).unwrap()
+        })
+    }
+
     fn fixture(base: &str) -> (tempdir::Dir, SubmitArgs, Value) {
         let dir = tempdir::Dir::new();
         let sa = json!({
             "client_email": "ci@example.iam.gserviceaccount.com",
-            "private_key": include_str!("testdata/test-rsa-key.pem"),
+            "private_key": test_key(),
             "token_uri": format!("{base}/token"),
         });
         fs::write(dir.0.join("sa.json"), sa.to_string()).unwrap();
