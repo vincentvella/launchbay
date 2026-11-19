@@ -1,0 +1,20 @@
+[package]
+name = "launchbay"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.89"
+description = "Local build and store-upload queue for Expo / React Native apps"
+
+[dependencies]
+anyhow = "1"
+axum = { version = "0.8", features = ["ws"] }
+chrono = "0.4"
+clap = { version = "4", features = ["derive", "env"] }
+jsonwebtoken = { version = "12", features = ["rust_crypto"] }
+libc = "0.2"
+rusqlite = { version = "0.43", features = ["bundled"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+tungstenite = "0.29"
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "net", "process", "time", "sync", "fs", "io-util"] }
+ureq = { version = "3", features = ["json"] }

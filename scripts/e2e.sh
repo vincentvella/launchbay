@@ -1,0 +1,142 @@
+#!/usr/bin/env bash
+# End-to-end check of the queue against a real daemon: lane limits, cancel (queued + running),
+# scheduling, failure + retry, and crash recovery. Uses a throwaway LAUNCHBAY_HOME and port.
+set -euo pipefail
+cd "$(dirname "$0")/.."
+cargo build -q
+BIN=$PWD/target/debug/launchbay
+export LAUNCHBAY_HOME; LAUNCHBAY_HOME=$(mktemp -d)
+export LAUNCHBAY_PORT=$((20000 + RANDOM % 20000))
+DPID=
+trap '[ -n "$DPID" ] && kill "$DPID" 2>/dev/null; pkill -f "sleep 3[01]7" 2>/dev/null; rm -rf "$LAUNCHBAY_HOME"' EXIT
+
+lb() { "$BIN" "$@"; }
+fail() { echo "FAIL: $*"; lb ls || true; exit 1; }
+ok() { echo "ok - $*"; }
+start() {
+  "$BIN" daemon --limit android=2 >>"$LAUNCHBAY_HOME/daemon.log" 2>&1 &
+  DPID=$!
+  for _ in $(seq 100); do lb ls >/dev/null 2>&1 && return; sleep 0.1; done
+  cat "$LAUNCHBAY_HOME/daemon.log"; fail "daemon did not start"
+}
+field() { lb ls --json | jq -r ".[] | select(.id == $1) | .$2"; }
+count() { lb ls --json | jq "[.[] | select(.lane == \"$1\" and .status == \"$2\")] | length"; }
+add() { lb add "$@" | awk '{print $3}'; }
+wait_status() { # id status [timeout-seconds]
+  for _ in $(seq $((${3:-5} * 10))); do [ "$(field "$1" status)" = "$2" ] && return; sleep 0.1; done
+  fail "job $1 expected $2, got $(field "$1" status)"
+}
+
+start
+
+# Lane limits: ios is capped at 1 by default, android at 2 here.
+I1=$(add --lane ios -- sleep 3)
+I2=$(add --lane ios -- sleep 3)
+I3=$(add --lane ios -- sleep 3)
+A1=$(add --lane android -- sleep 3)
+A2=$(add --lane android -- sleep 3)
+A3=$(add --lane android -- sleep 3)
+sleep 1
+[ "$(count ios running)" = 1 ] || fail "ios should run 1, runs $(count ios running)"
+[ "$(count android running)" = 2 ] || fail "android should run 2, runs $(count android running)"
+ok "lane limits (ios 1, android 2)"
+
+# Cancel a queued job, then the running one; the next ios job must take the slot.
+lb cancel "$I3" >/dev/null
+[ "$(field "$I3" status)" = canceled ] || fail "queued cancel"
+lb cancel "$I1" >/dev/null
+wait_status "$I1" canceled
+wait_status "$I2" running
+ok "cancel queued + running, slot handed on"
+
+# Scheduling: a job set 2s out stays queued until then.
+S=$(add --at +2s -- echo scheduled-hello)
+sleep 0.5
+[ "$(field "$S" status)" = queued ] || fail "scheduled job started early"
+wait_status "$S" succeeded 5
+lb logs "$S" | grep -q scheduled-hello || fail "log missing output"
+ok "scheduled job waits, runs, logs output"
+
+# Failure is recorded; retry queues a fresh copy.
+F=$(add -- sh -c 'echo boom >&2; exit 3')
+wait_status "$F" failed
+[ "$(field "$F" exit_code)" = 3 ] || fail "exit code"
+lb logs "$F" | grep -q boom || fail "stderr not logged"
+R=$(lb retry "$F" | awk '{print $3}')
+[ "$R" != "$F" ] || fail "retry reused id"
+wait_status "$R" failed
+ok "failure recorded, retry runs a new job"
+
+# A job whose command can't start fails cleanly instead of hanging.
+N=$(add -- /no/such/binary)
+wait_status "$N" failed
+ok "unstartable command fails"
+
+# Crash recovery: kill -9 the daemon mid-job; on restart the job is failed and its process stopped.
+wait_status "$A3" succeeded 10
+C=$(add --lane recover -- sleep 317)
+wait_status "$C" running
+CPID=$(field "$C" pid)
+kill -9 "$DPID"; wait "$DPID" 2>/dev/null || true
+kill -0 "$CPID" 2>/dev/null || fail "job died with the daemon (expected it to outlive it)"
+start
+[ "$(field "$C" status)" = failed ] || fail "orphan not marked failed"
+sleep 0.5
+kill -0 "$CPID" 2>/dev/null && fail "orphaned process $CPID still running"
+ok "crash recovery fails + stops orphaned job"
+
+# Submit plumbing, without touching a store: no credentials means a clear failure, no network.
+unset LAUNCHBAY_ASC_KEY_ID LAUNCHBAY_ASC_ISSUER_ID LAUNCHBAY_ASC_KEY_PATH LAUNCHBAY_PLAY_SERVICE_ACCOUNT
+T=$(mktemp -d); touch "$T/App.app" "$T/App.ipa"
+out=$(lb submit --path "$T/App.app" 2>&1 || true); grep -q simulator <<<"$out" || fail "submit accepted a simulator .app"
+out=$(lb submit --job "$F" 2>&1 || true); grep -q "has no artifact" <<<"$out" || fail "submit --job without artifact"
+U=$(lb submit --path "$T/App.ipa" --project "$T" | awk '{print $4}')
+wait_status "$U" failed
+[ "$(field "$U" lane)" = ios-submit ] || fail "ipa should go to the ios-submit lane"
+lb logs "$U" | grep -q LAUNCHBAY_ASC_KEY_ID || fail "missing-credential message"
+rm -rf "$T"
+ok "submit routes by extension, rejects simulator builds, explains missing credentials"
+
+# /builds validates up front and queues one job per platform lane (these fail fast: not a git repo).
+P=$(mktemp -d); echo '{"build":{"production":{}}}' >"$P/eas.json"
+out=$(lb build --platform ios --profile nope --project "$P" 2>&1 || true); grep -q 'no profile "nope"' <<<"$out" || fail "bad profile: $out"
+out=$(lb build --platform ios --simulator --submit --project "$P" 2>&1 || true); grep -q "simulator" <<<"$out" || fail "simulator submit: $out"
+ids=$(lb build --platform all --project "$P" | awk '{print $3}')
+for id in $ids; do wait_status "$id" failed; lb logs "$id" | grep -q "git init" || fail "job $id: expected git error"; done
+[ "$(for id in $ids; do field "$id" lane; done | tr '\n' ' ')" = "ios android " ] || fail "build lanes"
+rm -rf "$P"
+ok "builds endpoint validates profiles and queues per-platform jobs"
+
+# Live updates over WebSocket: `watch` sees every transition, `logs -f` streams while running.
+W=$LAUNCHBAY_HOME/watch.jsonl
+lb watch --json >"$W" & WPID=$!
+sleep 0.5
+L=$(add -- sh -c 'echo one; sleep 1.5; printf "two \303\251\n"')
+sleep 0.5
+out=$(lb logs -f "$L"); code=$?
+[ $code = 0 ] || fail "logs -f on a succeeded job exited $code"
+grep -q one <<<"$out" && grep -q "two é" <<<"$out" || fail "logs -f output: $out"
+lb logs -f "$F" >/dev/null 2>&1 && fail "logs -f on a failed job exited 0"
+sleep 0.3; kill $WPID
+[ "$(head -1 "$W" | jq -r .type)" = snapshot ] || fail "watch should start with a snapshot"
+seen=$(jq -r "select(.type == \"job\" and .job.id == $L) | .job.status" "$W" | tr '\n' ' ')
+[ "$seen" = "queued running succeeded " ] || fail "watch saw: $seen"
+ok "watch streams transitions; logs -f follows live output and exits with the job"
+
+# Build logs run to megabytes: streaming must deliver every byte, in order.
+B=$(add -- sh -c 'head -c 5000000 /dev/urandom | base64')
+lb logs -f "$B" >"$LAUNCHBAY_HOME/big.ws" 2>/dev/null || fail "big log job failed"
+cmp -s "$LAUNCHBAY_HOME/big.ws" "$LAUNCHBAY_HOME/logs/$B.log" || fail "streamed log differs from log file"
+ok "streams a $(wc -c <"$LAUNCHBAY_HOME/big.ws" | tr -d ' ')-byte log intact"
+
+TOKEN=$(cat "$LAUNCHBAY_HOME/token")
+code=$(curl -s -o /dev/null -w '%{http_code}' "http://127.0.0.1:$LAUNCHBAY_PORT/jobs?token=$TOKEN")
+[ "$code" = 200 ] || fail "?token= auth got $code"
+ok "auth accepts ?token= (for WebSocket clients without headers)"
+
+# Bad token is rejected.
+code=$(curl -s -o /dev/null -w '%{http_code}' -H 'Authorization: Bearer nope' "http://127.0.0.1:$LAUNCHBAY_PORT/jobs")
+[ "$code" = 401 ] || fail "bad token got $code"
+ok "auth rejects bad token"
+
+echo "all e2e checks passed"
