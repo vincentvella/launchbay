@@ -1,0 +1,34 @@
+{
+  "name": "app",
+  "version": "1.0.0",
+  "main": "index.ts",
+  "dependencies": {
+    "basalt-appkit": "^0.2.9",
+    "basalt-core": "^0.2.9",
+    "basalt-subprocess": "0.2.9",
+    "expo": "~58.0.26",
+    "expo-status-bar": "~58.0.5",
+    "react": "19.3.0",
+    "react-native": "0.88.1",
+    "tailwindcss": "^4",
+    "uniwind": "^1.14.0"
+  },
+  "devDependencies": {
+    "@react-native-community/cli": "*",
+    "@react-native/metro-config": "*",
+    "@types/react": "~19.3.0",
+    "eslint": "^9.0.0",
+    "eslint-config-expo": "~58.0.4",
+    "typescript": "~6.0.3"
+  },
+  "scripts": {
+    "start": "expo start",
+    "macos": "react-native run-macos",
+    "lint": "eslint .",
+    "typecheck": "tsc --noEmit"
+  },
+  "private": true,
+  "patchedDependencies": {
+    "basalt-core@0.2.9": "patches/basalt-core@0.2.9.patch"
+  }
+}

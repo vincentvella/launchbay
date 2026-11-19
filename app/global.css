@@ -1,0 +1,9 @@
+@import 'tailwindcss';
+@import 'uniwind';
+
+@layer utilities {
+  /* React Native needs one real font name, not a CSS fallback stack. */
+  .font-mono {
+    font-family: Menlo;
+  }
+}

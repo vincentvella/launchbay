@@ -1,0 +1,120 @@
+# launchbay
+
+A local build and store-upload queue for Expo / React Native apps. A daemon runs jobs with a
+per-lane concurrency limit (bays), so one iOS build runs at a time while Android builds run
+alongside, and scheduled jobs wait for their time.
+
+```bash
+cargo build --release
+launchbay daemon --limit android=2          # ios defaults to 1, other lanes to --default-limit (1)
+launchbay add --lane ios -- bunx expo prebuild --platform ios
+launchbay add --lane ios --at 21:30 -- ./scripts/upload.sh
+launchbay ls            # --json for scripts
+launchbay logs 3
+launchbay cancel 3      # queued: dropped; running: SIGTERM to its process group, SIGKILL after 10s
+launchbay retry 3
+```
+
+## Builds
+
+```bash
+launchbay build --platform all --profile production   # one job per platform, on its own lane
+launchbay build --platform ios --simulator             # simulator .app, no signing
+launchbay build --platform android --apk --at 02:00
+```
+
+Each build job:
+
+1. Copies the git checkout (tracked and untracked-but-not-ignored files, like EAS) into
+   `~/.launchbay/work/<job>`, so iOS and Android builds of one app run side by side. Ignored files
+   such as `.env.local` are not copied; put build env in the eas.json profile.
+2. Installs dependencies from the lockfile (bun, pnpm, yarn or npm, frozen).
+3. Runs `expo prebuild` unless the native folder is committed (a bare project), same rule as EAS.
+4. iOS: `xcodebuild archive` + `-exportArchive` with automatic signing through the Apple account
+   Xcode is signed in to (`LAUNCHBAY_APPLE_TEAM_ID` sets the team), or a simulator build.
+   Android: `gradlew :app:bundleRelease` (or `assembleRelease` for `--apk`). Set
+   `LAUNCHBAY_ANDROID_KEYSTORE`, `_KEYSTORE_PASSWORD`, `_KEY_ALIAS` (and optionally `_KEY_PASSWORD`)
+   to sign with your upload key; otherwise the project's own release config is used, which for the
+   Expo template is the debug key.
+5. Copies the artifact to `~/.launchbay/artifacts/<job>/`; the workdir is deleted when the job ends.
+
+From an eas.json profile it reads `extends`, `env`, `distribution` (`internal` exports for release
+testing), `ios.simulator`, `ios.buildConfiguration`, `ios.scheme`, `android.buildType` and
+`android.gradleCommand`. Everything else is ignored for now.
+
+## Submit
+
+```bash
+launchbay build --platform all --submit               # each build queues its upload when it succeeds
+launchbay submit --job 12                             # upload a finished build job's artifact
+launchbay submit --path app-release.aab --at 09:00    # scheduled upload of a file
+```
+
+The store comes from the file: `.ipa` goes to App Store Connect, `.aab`/`.apk` to Google Play.
+Uploads run on their own lanes (`ios-submit`, `android-submit`), so they don't hold up builds.
+Settings come from eas.json's `submit` profiles (same field names as EAS, `extends` honoured),
+and these environment variables, read by the daemon, take precedence:
+
+| | env | eas.json `submit.<profile>` |
+|---|---|---|
+| iOS | `LAUNCHBAY_ASC_KEY_ID`, `LAUNCHBAY_ASC_ISSUER_ID` | `ios.ascApiKeyId`, `ios.ascApiKeyIssuerId` |
+| | `LAUNCHBAY_ASC_KEY_PATH` (optional) | `ios.ascApiKeyPath` |
+| Android | `LAUNCHBAY_PLAY_SERVICE_ACCOUNT` | `android.serviceAccountKeyPath` |
+| | | `android.track` (default `internal`), `releaseStatus`, `rollout`, `changesNotSentForReview`, `applicationId` |
+
+iOS uploads use `xcrun altool --upload-package --wait` with an App Store Connect API key, so the job
+ends when Apple has processed the build and it's on TestFlight. Without a key path, altool looks
+for `AuthKey_<id>.p8` in `~/.appstoreconnect/private_keys`. Android uploads use the Play Edits API
+with a service account: create an edit, upload, set the track release, commit; a failed step
+deletes the edit so it doesn't block the next upload. The package name comes from
+`applicationId` or `expo.android.package` in app.json.
+
+## Live updates
+
+```bash
+launchbay watch          # job changes as they happen (--json for raw events)
+launchbay logs -f 12     # stream a job's log until it ends; exit code 0 only if it succeeded
+```
+
+## Desktop app
+
+`app/` is a macOS app on [Basalt](https://basaltjs.dev) (React Native on the desktop), styled with
+Tailwind through Uniwind. It shows the queue live, streams the selected job's log, and can queue
+builds (with a folder picker), cancel, retry and submit.
+
+```bash
+launchbay daemon &         # the app connects to 127.0.0.1:7717 and reconnects if it restarts
+cd app && bun install
+bun run macos -- --build   # first run compiles Hermes and React Native: tens of minutes
+bun run macos              # later runs
+```
+
+It reads the token from `~/.launchbay/token` through the shell (`basalt-subprocess`), since the app's
+JS has no file access. Metro defaults to port 8081; pass `-- --port <n>` if something else holds it.
+
+`app/patches/basalt-core@0.2.9.patch` backports vincentvella/basalt#8 (VoiceOver activation of
+buttons). Delete it, and its `patchedDependencies` entry, when bumping basalt-core past 0.2.9.
+
+## API
+
+HTTP on `127.0.0.1:7717`, authenticated with `Authorization: Bearer <token>` or `?token=<token>`
+(for WebSocket clients that can't set headers). Every message is JSON.
+
+| | |
+|---|---|
+| `GET /jobs?limit=N` | recent jobs, newest first |
+| `POST /jobs` | `{lane, cmd: [..], cwd, scheduled_at?}` queues a job |
+| `GET /jobs/{id}` | one job |
+| `POST /jobs/{id}/cancel` / `retry` | cancel, or queue a copy |
+| `GET /jobs/{id}/log` | the log so far, as text |
+| `WS /events` | `{type: "snapshot", jobs}` on connect, then `{type: "job", job}` on every change (a new snapshot if the client falls behind) |
+| `WS /jobs/{id}/log/ws` | `{type: "log", id, data}` from the start of the log, live while it runs, then `{type: "end", job}` and close |
+
+## State
+
+State lives in `~/.launchbay` (`LAUNCHBAY_HOME` overrides): `launchbay.db` (SQLite), `logs/<id>.log`,
+and `token`, the bearer token for the HTTP API on `127.0.0.1:7717` (`LAUNCHBAY_PORT`).
+
+If the daemon dies mid-job, the next start marks that job failed and stops its process group.
+
+`scripts/e2e.sh` checks all of the above against a real daemon.

@@ -1,0 +1,80 @@
+import { useState } from 'react';
+import { Text, View } from 'react-native';
+
+import { cancelJob, queueSubmit, retryJob } from '../api';
+import type { Job } from '../api';
+import { describeJob, describeWhen, isSubmittable } from '../format';
+import { STATUS_TEXT } from '../status';
+import { useLog } from '../useLog';
+import { Button } from './Button';
+import { LogView } from './LogView';
+import { StatusDot } from './StatusDot';
+
+interface Props {
+  job: Job;
+  now: number;
+  onSelect: (id: number) => void;
+  token: string;
+}
+
+function errorMessage(e: unknown): string {
+  return e instanceof Error ? e.message : String(e);
+}
+
+export function JobDetail({ job, now, onSelect, token }: Props) {
+  const log = useLog(token, job.id);
+  const [error, setError] = useState<string | null>(null);
+  const active = job.status === 'queued' || job.status === 'running';
+  const when = describeWhen(job, now);
+
+  async function act(action: () => Promise<Job>, select: boolean): Promise<void> {
+    setError(null);
+    try {
+      const result = await action();
+      if (select) {
+        onSelect(result.id);
+      }
+    } catch (e) {
+      setError(errorMessage(e));
+    }
+  }
+
+  return (
+    <View className="flex-1 gap-1.5 p-4">
+      <View className="flex-row items-center gap-2.5">
+        <StatusDot status={job.status} />
+        <Text className="text-base font-semibold text-stone-900 dark:text-stone-100">
+          #{job.id} {describeJob(job)}
+        </Text>
+        <View className="ml-auto flex-row gap-2">
+          {active && (
+            <Button
+              disabled={job.cancel_requested}
+              label={job.cancel_requested ? 'Canceling…' : 'Cancel'}
+              onPress={() => act(() => cancelJob(token, job.id), false)}
+            />
+          )}
+          {!active && <Button label="Retry" onPress={() => act(() => retryJob(token, job.id), true)} />}
+          {isSubmittable(job) && (
+            <Button label="Submit to store" onPress={() => act(() => queueSubmit(token, job.id), true)} primary />
+          )}
+        </View>
+      </View>
+      <Text className={`text-xs ${STATUS_TEXT[job.status]}`}>
+        {job.status}
+        {when ? ` · ${when}` : ''}
+        {job.error ? ` · ${job.error}` : ''}
+      </Text>
+      <Text className="font-mono text-[11px] text-stone-500 dark:text-stone-400" numberOfLines={1} selectable>
+        {job.cwd}
+      </Text>
+      {job.artifact && (
+        <Text className="font-mono text-[11px] text-stone-900 dark:text-stone-100" numberOfLines={1} selectable>
+          → {job.artifact}
+        </Text>
+      )}
+      {error && <Text className="text-orange-700 dark:text-orange-400">{error}</Text>}
+      <LogView log={log} />
+    </View>
+  );
+}
