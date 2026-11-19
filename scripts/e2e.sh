@@ -8,7 +8,16 @@ BIN=$PWD/target/debug/launchbay
 export LAUNCHBAY_HOME; LAUNCHBAY_HOME=$(mktemp -d)
 export LAUNCHBAY_PORT=$((20000 + RANDOM % 20000))
 DPID=
-trap '[ -n "$DPID" ] && kill "$DPID" 2>/dev/null; pkill -f "sleep 3[01]7" 2>/dev/null; rm -rf "$LAUNCHBAY_HOME"' EXIT
+# Keeps the script's own exit code: bash 5 applies `set -e` inside an EXIT trap, so one cleanup
+# command finding nothing to kill would otherwise fail a passing run.
+cleanup() {
+  local rc=$?
+  kill $(jobs -p) 2>/dev/null || true
+  pkill -f "sleep 3[01]7" 2>/dev/null || true
+  rm -rf "$LAUNCHBAY_HOME"
+  exit $rc
+}
+trap cleanup EXIT
 
 lb() { "$BIN" "$@"; }
 fail() { echo "FAIL: $*"; lb ls || true; exit 1; }
@@ -109,7 +118,9 @@ ok "builds endpoint validates profiles and queues per-platform jobs"
 
 # Live updates over WebSocket: `watch` sees every transition, `logs -f` streams while running.
 W=$LAUNCHBAY_HOME/watch.jsonl
-lb watch --json >"$W" & WPID=$!
+# The binary itself, not the lb function: backgrounding a function forks a subshell, and killing
+# that leaves the real watch process running.
+"$BIN" watch --json >"$W" & WPID=$!
 sleep 0.5
 L=$(add -- sh -c 'echo one; sleep 1.5; printf "two \303\251\n"')
 sleep 0.5
