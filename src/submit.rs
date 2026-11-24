@@ -62,6 +62,15 @@ fn ios(a: &SubmitArgs, p: &Value) -> Result<()> {
     let mut cmd = Command::new("xcrun");
     cmd.args(["altool", "--upload-package"]).arg(&a.path);
     cmd.args(["--api-key", &key_id, "--api-issuer", &issuer, "--wait"]);
+    // Without it altool looks the app up by bundle id first, an extra API call that fails on its
+    // own (e.g. while an agreement is pending) with only "Cannot determine the Apple ID".
+    if let Some(id) = p["ascAppId"]
+        .as_str()
+        .map(String::from)
+        .or(p["ascAppId"].as_u64().map(|n| n.to_string()))
+    {
+        cmd.args(["--apple-id", &id]);
+    }
     // Without a path, altool looks for AuthKey_<id>.p8 in ~/.appstoreconnect/private_keys and friends.
     if let Some(key) = setting("LAUNCHBAY_ASC_KEY_PATH", &p["ascApiKeyPath"]) {
         cmd.arg("--p8-file-path").arg(a.project.join(key));
