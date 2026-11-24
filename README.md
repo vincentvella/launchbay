@@ -30,8 +30,13 @@ Each build job:
    such as `.env.local` are not copied; put build env in the eas.json profile.
 2. Installs dependencies from the lockfile (bun, pnpm, yarn or npm, frozen).
 3. Runs `expo prebuild` unless the native folder is committed (a bare project), same rule as EAS.
-4. iOS: `xcodebuild archive` + `-exportArchive` with automatic signing through the Apple account
-   Xcode is signed in to (`LAUNCHBAY_APPLE_TEAM_ID` sets the team), or a simulator build.
+4. iOS: `xcodebuild archive` + `-exportArchive` with manual signing, or a simulator build. Every
+   app and extension target gets the installed App Store profile for its bundle id (ad hoc for
+   `distribution: internal`) and that profile's certificate from the login keychain, the same
+   material `appsign install` puts on the Mac. Launchbay never lets Xcode create certificates or
+   profiles: Apple caps Distribution certificates per account. The team is
+   `LAUNCHBAY_APPLE_TEAM_ID`, else `appleTeamId` from eas.json's submit profiles, else the team
+   on the keychain's distribution certificate.
    Android: `gradlew :app:bundleRelease` (or `assembleRelease` for `--apk`). Set
    `LAUNCHBAY_ANDROID_KEYSTORE`, `_KEYSTORE_PASSWORD`, `_KEY_ALIAS` (and optionally `_KEY_PASSWORD`)
    to sign with your upload key; otherwise the project's own release config is used, which for the
@@ -39,8 +44,13 @@ Each build job:
 5. Copies the artifact to `~/.launchbay/artifacts/<job>/`; the workdir is deleted when the job ends.
 
 From an eas.json profile it reads `extends`, `env`, `distribution` (`internal` exports for release
-testing), `ios.simulator`, `ios.buildConfiguration`, `ios.scheme`, `android.buildType` and
-`android.gradleCommand`. Everything else is ignored for now.
+testing), `autoIncrement`, `ios.simulator`, `ios.buildConfiguration`, `ios.scheme`,
+`android.buildType` and `android.gradleCommand`. Everything else is ignored for now. Builds run
+with `EXPO_RELEASE=1`, so an app config can leave dev-only plugins out.
+
+With `autoIncrement`, the build number is one past the highest the store already has, read with
+the submit profile's credentials (below) before the build starts. If that fails, the log says so
+and the project's own number is used.
 
 ## Submit
 
