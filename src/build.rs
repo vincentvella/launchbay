@@ -108,9 +108,15 @@ pub fn run(a: BuildArgs) -> Result<PathBuf> {
     let job = std::env::var("LAUNCHBAY_JOB_ID")
         .context("run-build is meant to be started by the daemon")?;
     let home = crate::home();
-    let mut profile = load_profile(&a.project, &a.profile)?;
+    let raw = load_section(&a.project, "build", &a.profile)?;
+    let mut profile = profile_from(&raw)?;
     profile.simulator |= a.simulator;
     profile.apk |= a.apk;
+    let build_number = if auto_increment(&raw, &a.platform) && !profile.simulator {
+        next_build_number(&a)
+    } else {
+        None
+    };
 
     // Build from a private copy so an iOS and an Android build of the same app can run at once
     // without fighting over node_modules, and the user's tree never gets build output.
@@ -130,6 +136,8 @@ pub fn run(a: BuildArgs) -> Result<PathBuf> {
 
     let mut env = profile.env.clone();
     env.insert("CI".into(), "1".into());
+    // Lets an app config leave dev-only plugins out; EAS_BUILD did that on EAS.
+    env.insert("EXPO_RELEASE".into(), "1".into());
     let (pm, pm_dir) = PackageManager::detect(&app, &work)?;
     step(&format!("Installing dependencies with {}", pm.name()));
     sh(pm.install(), &pm_dir, &env)?;
@@ -156,12 +164,68 @@ pub fn run(a: BuildArgs) -> Result<PathBuf> {
     let out = home.join("artifacts").join(&job);
     fs::create_dir_all(&out)?;
     let artifact = match a.platform.as_str() {
-        "ios" => build_ios(&app, &profile, &out, &env, bare)?,
-        "android" => build_android(&app, &profile, &out, &env)?,
+        "ios" => {
+            let team = apple_team(&a.project, &a.profile);
+            build_ios(&app, &profile, &out, &env, bare, build_number, &team)?
+        }
+        "android" => build_android(&app, &profile, &out, &env, build_number)?,
         p => bail!("unknown platform {p:?}"),
     };
     step(&format!("artifact: {}", artifact.display()));
     Ok(artifact)
+}
+
+/// LAUNCHBAY_APPLE_TEAM_ID, else appleTeamId from the submit profile named like the build
+/// profile, else from any submit profile. Empty means the signing script takes the team of the
+/// keychain's distribution certificate.
+fn apple_team(project: &Path, profile: &str) -> String {
+    if let Ok(t) = std::env::var("LAUNCHBAY_APPLE_TEAM_ID") {
+        return t;
+    }
+    let team = |p: &Value| p["ios"]["appleTeamId"].as_str().map(String::from);
+    if let Some(t) = load_section(project, "submit", profile)
+        .ok()
+        .as_ref()
+        .and_then(team)
+    {
+        return t;
+    }
+    let text = fs::read_to_string(project.join("eas.json")).unwrap_or_default();
+    let json: Value = serde_json::from_str(&text).unwrap_or_default();
+    json["submit"]
+        .as_object()
+        .into_iter()
+        .flat_map(|m| m.values())
+        .find_map(team)
+        .unwrap_or_default()
+}
+
+/// eas.json's `autoIncrement`, where `ios`/`android` override the profile's top level.
+fn auto_increment(raw: &Value, platform: &str) -> bool {
+    let v = match &raw[platform]["autoIncrement"] {
+        Value::Null => &raw["autoIncrement"],
+        v => v,
+    };
+    !matches!(v, Value::Null | Value::Bool(false))
+}
+
+/// One past the store's latest build number. EAS keeps this counter on its servers; asking the
+/// store instead needs no account and can't fall behind builds made elsewhere.
+fn next_build_number(a: &BuildArgs) -> Option<u64> {
+    step("Reading the latest build number from the store (autoIncrement)");
+    match crate::submit::latest_build_number(&a.project, &a.profile, &a.platform) {
+        Ok(n) => {
+            println!("store has {n}; building {}", n + 1);
+            Some(n + 1)
+        }
+        Err(e) => {
+            println!(
+                "warning: couldn't read it ({e:#}), so the project's own build number is used and \
+                 the store may reject the upload as a duplicate"
+            );
+            None
+        }
+    }
 }
 
 fn build_ios(
@@ -170,6 +234,8 @@ fn build_ios(
     out: &Path,
     env: &HashMap<String, String>,
     bare: bool,
+    build_number: Option<u64>,
+    team: &str,
 ) -> Result<PathBuf> {
     let ios = app.join("ios");
     if bare && ios.join("Podfile").exists() {
@@ -232,23 +298,42 @@ fn build_ios(
         return Ok(dest);
     }
 
-    // Device build: automatic signing with whatever Apple account Xcode is signed in to.
-    let team = std::env::var("LAUNCHBAY_APPLE_TEAM_ID").ok();
+    if let Some(n) = build_number {
+        // Sets CFBundleVersion in every target's Info.plist, so app extensions match the app.
+        step(&format!("agvtool new-version {n}"));
+        sh(
+            ["xcrun", "agvtool", "new-version", "-all", &n.to_string()]
+                .map(String::from)
+                .to_vec(),
+            &ios,
+            env,
+        )?;
+    }
+    let xcodeproj = find_ext(&ios, "xcodeproj")?.context("no .xcodeproj in ios/")?;
+    let kind = if p.internal { "ad-hoc" } else { "app-store" };
+    step(&format!(
+        "Signing every target with an installed {kind} profile"
+    ));
+    let script = build.join("ios_signing.rb");
+    fs::create_dir_all(&build)?;
+    fs::write(&script, include_str!("ios_signing.rb"))?;
+    let signing: Value = serde_json::from_str(&capture(
+        Command::new("ruby")
+            .arg(&script)
+            .arg(&xcodeproj)
+            .arg(team)
+            .arg(&config)
+            .arg(kind)
+            .current_dir(&ios)
+            // Its per-target choices and errors go to the job log.
+            .stderr(std::process::Stdio::inherit()),
+    )?)
+    .context("parsing the signing script's output")?;
+
     let archive = build.join(format!("{scheme}.xcarchive"));
     step(&format!("xcodebuild archive {scheme} ({config})"));
-    xc.extend(
-        [
-            "-destination",
-            "generic/platform=iOS",
-            "-allowProvisioningUpdates",
-            "-archivePath",
-        ]
-        .map(String::from),
-    );
+    xc.extend(["-destination", "generic/platform=iOS", "-archivePath"].map(String::from));
     xc.push(archive.to_string_lossy().into());
-    if let Some(t) = &team {
-        xc.push(format!("DEVELOPMENT_TEAM={t}"));
-    }
     xc.push("archive".into());
     sh(xc, app, env)?;
 
@@ -262,15 +347,14 @@ fn build_ios(
             } else {
                 "app-store-connect"
             },
-            team.as_deref(),
-        ),
+            &signing,
+        )?,
     )?;
     let export = build.join("export");
     sh(
         [
             "xcodebuild",
             "-exportArchive",
-            "-allowProvisioningUpdates",
             "-archivePath",
             &archive.to_string_lossy(),
             "-exportPath",
@@ -289,21 +373,37 @@ fn build_ios(
     Ok(dest)
 }
 
-fn export_options(method: &str, team: Option<&str>) -> String {
-    let team = team
-        .map(|t| format!("  <key>teamID</key><string>{t}</string>\n"))
-        .unwrap_or_default();
-    format!(
+/// Manual-signing export options naming the profile the signing script chose for each bundle id.
+fn export_options(method: &str, signing: &Value) -> Result<String> {
+    let field = |k: &str| {
+        signing[k]
+            .as_str()
+            .with_context(|| format!("signing script gave no {k}"))
+    };
+    let mut profiles = String::new();
+    for (bundle, uuid) in signing["profiles"].as_object().into_iter().flatten() {
+        let uuid = uuid.as_str().context("profile UUID is not a string")?;
+        profiles.push_str(&format!("    <key>{bundle}</key><string>{uuid}</string>\n"));
+    }
+    Ok(format!(
         r#"<?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
 <plist version="1.0">
 <dict>
   <key>method</key><string>{method}</string>
-  <key>signingStyle</key><string>automatic</string>
-{team}</dict>
+  <key>signingStyle</key><string>manual</string>
+  <key>teamID</key><string>{team}</string>
+  <key>signingCertificate</key><string>{cert}</string>
+  <key>provisioningProfiles</key>
+  <dict>
+{profiles}  </dict>
+  <key>manageAppVersionAndBuildNumber</key><false/>
+</dict>
 </plist>
-"#
-    )
+"#,
+        team = field("team")?,
+        cert = field("certificate")?,
+    ))
 }
 
 fn default_scheme(workspace: &Path) -> Result<String> {
@@ -338,6 +438,7 @@ fn build_android(
     p: &Profile,
     out: &Path,
     env: &HashMap<String, String>,
+    build_number: Option<u64>,
 ) -> Result<PathBuf> {
     let android = app.join("android");
     let task = p.gradle_command.clone().unwrap_or_else(|| {
@@ -384,6 +485,13 @@ fn build_android(
         ),
     }
 
+    if let Some(n) = build_number {
+        // Android Studio's override; wins over versionCode in build.gradle for every output.
+        env.insert(
+            "ORG_GRADLE_PROJECT_android.injected.version.code".into(),
+            n.to_string(),
+        );
+    }
     step(&format!("gradle {task}"));
     sh(cmd, &android, &env)?;
     let ext = if task.contains("bundle") {
@@ -601,15 +709,32 @@ mod tests {
     }
 
     #[test]
-    fn export_options_method_and_team() {
-        assert!(
-            export_options("app-store-connect", None)
-                .contains("<string>app-store-connect</string>")
-        );
-        assert!(!export_options("app-store-connect", None).contains("teamID"));
-        assert!(
-            export_options("release-testing", Some("ABCDE12345"))
-                .contains("<string>ABCDE12345</string>")
-        );
+    fn auto_increment_platform_overrides_top_level() {
+        let raw = json!({ "autoIncrement": true, "android": { "autoIncrement": false } });
+        assert!(auto_increment(&raw, "ios"));
+        assert!(!auto_increment(&raw, "android"));
+        assert!(auto_increment(
+            &json!({ "ios": { "autoIncrement": "buildNumber" } }),
+            "ios"
+        ));
+        assert!(!auto_increment(&json!({}), "ios"));
+    }
+
+    #[test]
+    fn export_options_name_each_profile() {
+        let signing = json!({ "team": "ABCDE12345", "certificate": "F00D", "profiles": {
+            "com.example.app": "uuid-app", "com.example.app.widget": "uuid-widget" } });
+        let plist = export_options("app-store-connect", &signing).unwrap();
+        for want in [
+            "<string>app-store-connect</string>",
+            "<string>manual</string>",
+            "<key>teamID</key><string>ABCDE12345</string>",
+            "<key>signingCertificate</key><string>F00D</string>",
+            "<key>com.example.app</key><string>uuid-app</string>",
+            "<key>com.example.app.widget</key><string>uuid-widget</string>",
+        ] {
+            assert!(plist.contains(want), "missing {want} in {plist}");
+        }
+        assert!(export_options("app-store-connect", &json!({})).is_err());
     }
 }

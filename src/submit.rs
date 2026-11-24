@@ -39,6 +39,17 @@ pub fn run(a: SubmitArgs) -> Result<()> {
     }
 }
 
+/// The highest build number the store has for this app (0 if none), read with the credentials
+/// of the submit profile named like the build profile. `autoIncrement` builds use this + 1, so
+/// they stay ahead of builds made by EAS or uploaded by hand.
+pub fn latest_build_number(project: &Path, profile: &str, platform: &str) -> Result<u64> {
+    let p = crate::build::load_section(project, "submit", profile)?;
+    match platform {
+        "ios" => asc_latest(project, &p["ios"], ASC_API),
+        _ => play_latest(project, &p["android"], PLAY_API),
+    }
+}
+
 /// The env var if set, else the eas.json field.
 fn setting(env: &str, field: &Value) -> Option<String> {
     std::env::var(env)
@@ -47,9 +58,7 @@ fn setting(env: &str, field: &Value) -> Option<String> {
 }
 
 fn ios(a: &SubmitArgs, p: &Value) -> Result<()> {
-    let need = "set LAUNCHBAY_ASC_KEY_ID / LAUNCHBAY_ASC_ISSUER_ID, or ascApiKeyId / ascApiKeyIssuerId in eas.json's submit profile";
-    let key_id = setting("LAUNCHBAY_ASC_KEY_ID", &p["ascApiKeyId"]).context(need)?;
-    let issuer = setting("LAUNCHBAY_ASC_ISSUER_ID", &p["ascApiKeyIssuerId"]).context(need)?;
+    let (key_id, issuer) = asc_credentials(p)?;
     let mut cmd = Command::new("xcrun");
     cmd.args(["altool", "--upload-package"]).arg(&a.path);
     cmd.args(["--api-key", &key_id, "--api-issuer", &issuer, "--wait"]);
@@ -69,25 +78,199 @@ fn ios(a: &SubmitArgs, p: &Value) -> Result<()> {
     Ok(())
 }
 
+fn asc_credentials(p: &Value) -> Result<(String, String)> {
+    let need = "set LAUNCHBAY_ASC_KEY_ID / LAUNCHBAY_ASC_ISSUER_ID, or ascApiKeyId / ascApiKeyIssuerId in eas.json's submit profile";
+    Ok((
+        setting("LAUNCHBAY_ASC_KEY_ID", &p["ascApiKeyId"]).context(need)?,
+        setting("LAUNCHBAY_ASC_ISSUER_ID", &p["ascApiKeyIssuerId"]).context(need)?,
+    ))
+}
+
+const ASC_API: &str = "https://api.appstoreconnect.apple.com";
+
+fn asc_latest(project: &Path, p: &Value, api: &str) -> Result<u64> {
+    let (key_id, issuer) = asc_credentials(p)?;
+    let key_path = match setting("LAUNCHBAY_ASC_KEY_PATH", &p["ascApiKeyPath"]) {
+        Some(k) => project.join(k),
+        None => default_p8(project, &key_id)?,
+    };
+    let pem = fs::read(&key_path).with_context(|| format!("reading {}", key_path.display()))?;
+    let key = jsonwebtoken::EncodingKey::from_ec_pem(&pem)
+        .with_context(|| format!("{} is not an App Store Connect .p8 key", key_path.display()))?;
+    let mut header = jsonwebtoken::Header::new(jsonwebtoken::Algorithm::ES256);
+    header.kid = Some(key_id);
+    let now = SystemTime::now().duration_since(UNIX_EPOCH)?.as_secs();
+    let claims =
+        json!({ "iss": issuer, "iat": now, "exp": now + 600, "aud": "appstoreconnect-v1" });
+    let auth = format!("Bearer {}", jsonwebtoken::encode(&header, &claims, &key)?);
+    let http = agent();
+    let get =
+        |url: String, what: &str| read(http.get(&url).header("Authorization", &auth).call(), what);
+
+    let app = match p["ascAppId"]
+        .as_str()
+        .map(String::from)
+        .or(p["ascAppId"].as_u64().map(|n| n.to_string()))
+    {
+        Some(id) => id,
+        None => {
+            let bundle = app_json(project, "/expo/ios/bundleIdentifier").context(
+                "no ios.bundleIdentifier in app.json; set ascAppId in eas.json's submit profile",
+            )?;
+            let apps = get(
+                format!("{api}/v1/apps?filter%5BbundleId%5D={bundle}"),
+                "looking up the app",
+            )?;
+            apps["data"][0]["id"]
+                .as_str()
+                .with_context(|| format!("no App Store Connect app with bundle id {bundle}"))?
+                .to_string()
+        }
+    };
+    // Build numbers only have to grow, not be contiguous, so the newest 200 uploads are enough.
+    let builds = get(
+        format!(
+            "{api}/v1/builds?filter%5Bapp%5D={app}&sort=-uploadedDate&limit=200&fields%5Bbuilds%5D=version"
+        ),
+        "listing builds",
+    )?;
+    Ok(builds["data"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|b| b["attributes"]["version"].as_str()?.parse::<u64>().ok())
+        .max()
+        .unwrap_or(0))
+}
+
+/// Where altool looks for AuthKey_<id>.p8 when no path is given.
+fn default_p8(project: &Path, key_id: &str) -> Result<PathBuf> {
+    let name = format!("AuthKey_{key_id}.p8");
+    let home = PathBuf::from(std::env::var("HOME").unwrap_or_default());
+    [
+        project.join("private_keys"),
+        home.join("private_keys"),
+        home.join(".private_keys"),
+        home.join(".appstoreconnect/private_keys"),
+    ]
+    .into_iter()
+    .map(|d| d.join(&name))
+    .find(|p| p.exists())
+    .with_context(|| format!("no {name} in ~/.appstoreconnect/private_keys; set LAUNCHBAY_ASC_KEY_PATH or ascApiKeyPath"))
+}
+
+fn play_latest(project: &Path, p: &Value, api: &str) -> Result<u64> {
+    let play = Play::connect(project, p, api)?;
+    let id = play.create_edit()?;
+    let result = (|| -> Result<u64> {
+        let mut codes = Vec::new();
+        for kind in ["bundles", "apks"] {
+            for b in play.get(&id, kind)?[kind].as_array().into_iter().flatten() {
+                codes.extend(b["versionCode"].as_u64());
+            }
+        }
+        // Releases can reference version codes whose files aren't listed (e.g. uploaded elsewhere).
+        for t in play.get(&id, "tracks")?["tracks"]
+            .as_array()
+            .into_iter()
+            .flatten()
+        {
+            for r in t["releases"].as_array().into_iter().flatten() {
+                for c in r["versionCodes"].as_array().into_iter().flatten() {
+                    codes.extend(c.as_str().and_then(|c| c.parse::<u64>().ok()));
+                }
+            }
+        }
+        Ok(codes.into_iter().max().unwrap_or(0))
+    })();
+    play.delete_edit(&id);
+    result
+}
+
 const PLAY_API: &str = "https://androidpublisher.googleapis.com";
 
+/// An authenticated Play Edits API client for one app.
+struct Play {
+    http: ureq::Agent,
+    auth: String,
+    package: String,
+    edits: String,
+}
+
+impl Play {
+    fn connect(project: &Path, p: &Value, api: &str) -> Result<Self> {
+        let sa_path = setting(
+            "LAUNCHBAY_PLAY_SERVICE_ACCOUNT",
+            &p["serviceAccountKeyPath"],
+        )
+        .context(
+            "set LAUNCHBAY_PLAY_SERVICE_ACCOUNT, or serviceAccountKeyPath in eas.json's submit profile",
+        )?;
+        let sa_path = project.join(sa_path);
+        let sa: Value = serde_json::from_str(
+            &fs::read_to_string(&sa_path)
+                .with_context(|| format!("reading {}", sa_path.display()))?,
+        )
+        .context("service account key is not JSON")?;
+        let package = match p["applicationId"].as_str() {
+            Some(id) => id.to_string(),
+            None => app_json(project, "/expo/android/package").context(
+                "no android.package in app.json; set applicationId in eas.json's submit profile",
+            )?,
+        };
+        let http = agent();
+        let auth = format!("Bearer {}", google_token(&http, &sa)?);
+        let edits = format!("{api}/androidpublisher/v3/applications/{package}/edits");
+        Ok(Self {
+            http,
+            auth,
+            package,
+            edits,
+        })
+    }
+
+    fn create_edit(&self) -> Result<String> {
+        let edit = read(
+            self.http
+                .post(&self.edits)
+                .header("Authorization", &self.auth)
+                .send_json(json!({})),
+            "creating edit",
+        )?;
+        Ok(edit["id"]
+            .as_str()
+            .context("Play returned an edit without an id")?
+            .to_string())
+    }
+
+    fn get(&self, id: &str, what: &str) -> Result<Value> {
+        read(
+            self.http
+                .get(&format!("{}/{id}/{what}", self.edits))
+                .header("Authorization", &self.auth)
+                .call(),
+            &format!("listing {what}"),
+        )
+    }
+
+    /// Drops a draft edit, so it doesn't block the next upload.
+    fn delete_edit(&self, id: &str) {
+        let _ = self
+            .http
+            .delete(&format!("{}/{id}", self.edits))
+            .header("Authorization", &self.auth)
+            .call();
+    }
+}
+
+fn agent() -> ureq::Agent {
+    ureq::Agent::config_builder()
+        .http_status_as_error(false)
+        .build()
+        .into()
+}
+
 fn android(a: &SubmitArgs, p: &Value, api: &str) -> Result<()> {
-    let sa_path = setting(
-        "LAUNCHBAY_PLAY_SERVICE_ACCOUNT",
-        &p["serviceAccountKeyPath"],
-    )
-    .context(
-        "set LAUNCHBAY_PLAY_SERVICE_ACCOUNT, or serviceAccountKeyPath in eas.json's submit profile",
-    )?;
-    let sa_path = a.project.join(sa_path);
-    let sa: Value = serde_json::from_str(
-        &fs::read_to_string(&sa_path).with_context(|| format!("reading {}", sa_path.display()))?,
-    )
-    .context("service account key is not JSON")?;
-    let package = match p["applicationId"].as_str() {
-        Some(id) => id.to_string(),
-        None => app_json_package(&a.project)?,
-    };
     let track = p["track"].as_str().unwrap_or("internal");
     let rollout = p["rollout"].as_f64();
     let status = p["releaseStatus"].as_str().unwrap_or(if rollout.is_some() {
@@ -95,23 +278,14 @@ fn android(a: &SubmitArgs, p: &Value, api: &str) -> Result<()> {
     } else {
         "completed"
     });
-
-    let http: ureq::Agent = ureq::Agent::config_builder()
-        .http_status_as_error(false)
-        .build()
-        .into();
-    let auth = format!("Bearer {}", google_token(&http, &sa)?);
-    let edits = format!("{api}/androidpublisher/v3/applications/{package}/edits");
-    let edit = read(
-        http.post(&edits)
-            .header("Authorization", &auth)
-            .send_json(json!({})),
-        "creating edit",
-    )?;
-    let id = edit["id"]
-        .as_str()
-        .context("Play returned an edit without an id")?
-        .to_string();
+    let play = Play::connect(&a.project, p, api)?;
+    let Play {
+        http,
+        auth,
+        package,
+        edits,
+    } = &play;
+    let id = play.create_edit()?;
 
     let result = (|| -> Result<()> {
         let kind = if a.path.extension().is_some_and(|e| e == "aab") {
@@ -129,7 +303,7 @@ fn android(a: &SubmitArgs, p: &Value, api: &str) -> Result<()> {
         );
         let res = http
             .post(&upload)
-            .header("Authorization", &auth)
+            .header("Authorization", auth)
             .header("Content-Type", "application/octet-stream")
             .send(&bytes[..]);
         let uploaded = read(res, "uploading")?;
@@ -145,7 +319,7 @@ fn android(a: &SubmitArgs, p: &Value, api: &str) -> Result<()> {
         let body = json!({ "track": track, "releases": [release] });
         read(
             http.put(&format!("{edits}/{id}/tracks/{track}"))
-                .header("Authorization", &auth)
+                .header("Authorization", auth)
                 .send_json(body),
             "updating track",
         )?;
@@ -156,7 +330,7 @@ fn android(a: &SubmitArgs, p: &Value, api: &str) -> Result<()> {
         }
         read(
             http.post(&commit)
-                .header("Authorization", &auth)
+                .header("Authorization", auth)
                 .send_empty(),
             "committing edit",
         )?;
@@ -164,11 +338,7 @@ fn android(a: &SubmitArgs, p: &Value, api: &str) -> Result<()> {
     })();
 
     if result.is_err() {
-        // Don't leave a dangling draft edit that blocks the next upload.
-        let _ = http
-            .delete(&format!("{edits}/{id}"))
-            .header("Authorization", &auth)
-            .call();
+        play.delete_edit(&id);
     }
     result?;
     println!("\n==> Released to {track}");
@@ -226,14 +396,11 @@ fn read(res: Result<ureq::http::Response<ureq::Body>, ureq::Error>, what: &str) 
     })
 }
 
-// shortcut: reads android.package from a static app.json only; app.config.js users set applicationId.
-fn app_json_package(project: &Path) -> Result<String> {
-    let text = fs::read_to_string(project.join("app.json")).unwrap_or_default();
-    let json: Value = serde_json::from_str(&text).unwrap_or_default();
-    json["expo"]["android"]["package"]
-        .as_str()
-        .map(String::from)
-        .context("no android.package in app.json; set applicationId in eas.json's submit profile")
+// shortcut: reads a static app.json only; app.config.js users set applicationId / ascAppId.
+fn app_json(project: &Path, pointer: &str) -> Option<String> {
+    let text = fs::read_to_string(project.join("app.json")).ok()?;
+    let json: Value = serde_json::from_str(&text).ok()?;
+    json.pointer(pointer)?.as_str().map(String::from)
 }
 
 #[cfg(test)]
@@ -285,7 +452,13 @@ mod tests {
                     );
                     return reply(StatusCode::OK, json!({ "access_token": "tok" }));
                 }
-                if !authed {
+                if path.starts_with("/v1/") {
+                    let jwt = parts.headers["authorization"].to_str().unwrap();
+                    let jwt = jwt.strip_prefix("Bearer ").unwrap();
+                    let header = jsonwebtoken::decode_header(jwt).unwrap();
+                    assert_eq!(header.alg, jsonwebtoken::Algorithm::ES256);
+                    assert_eq!(header.kid.as_deref(), Some("KEY123"));
+                } else if !authed {
                     return reply(StatusCode::UNAUTHORIZED, json!({}));
                 }
                 match (parts.method.as_str(), path.as_str()) {
@@ -306,6 +479,28 @@ mod tests {
                         }
                         reply(StatusCode::OK, v)
                     }
+                    ("GET", p) if p.ends_with("/edits/e1/bundles") => reply(
+                        StatusCode::OK,
+                        json!({ "bundles": [{ "versionCode": 3 }, { "versionCode": 5 }] }),
+                    ),
+                    ("GET", p) if p.ends_with("/edits/e1/apks") => {
+                        reply(StatusCode::OK, json!({ "kind": "apks" }))
+                    }
+                    ("GET", p) if p.ends_with("/edits/e1/tracks") => reply(
+                        StatusCode::OK,
+                        json!({ "tracks": [{ "track": "internal", "releases": [{ "versionCodes": ["7"] }] }] }),
+                    ),
+                    ("GET", p) if p.starts_with("/v1/apps?filter%5BbundleId%5D=com.example.app") => {
+                        reply(StatusCode::OK, json!({ "data": [{ "id": "123" }] }))
+                    }
+                    ("GET", p) if p.starts_with("/v1/builds?filter%5Bapp%5D=123&") => reply(
+                        StatusCode::OK,
+                        json!({ "data": [
+                            { "attributes": { "version": "9" } },
+                            { "attributes": { "version": "12" } },
+                            { "attributes": { "version": "1.0.3" } },
+                        ] }),
+                    ),
                     _ => reply(StatusCode::OK, json!({})),
                 }
             }
@@ -389,6 +584,42 @@ mod tests {
             "DELETE /androidpublisher/v3/applications/com.example.app/edits/e1"
         );
         assert!(!calls.iter().any(|c| c.contains(":commit")));
+    }
+
+    #[test]
+    fn play_latest_takes_max_of_files_and_releases() {
+        let (base, calls, _rt) = fake_play(false);
+        let (_dir, args, profile) = fixture(&base);
+        assert_eq!(play_latest(&args.project, &profile, &base).unwrap(), 7);
+        assert_eq!(
+            calls.lock().unwrap().last().unwrap(),
+            "DELETE /androidpublisher/v3/applications/com.example.app/edits/e1"
+        );
+    }
+
+    #[test]
+    fn asc_latest_finds_app_by_bundle_id_and_takes_max() {
+        let (base, _calls, _rt) = fake_play(false);
+        let dir = tempdir::Dir::new();
+        let out = Command::new("openssl")
+            .args([
+                "genpkey",
+                "-algorithm",
+                "EC",
+                "-pkeyopt",
+                "ec_paramgen_curve:P-256",
+            ])
+            .output()
+            .unwrap();
+        assert!(out.status.success());
+        fs::write(dir.0.join("key.p8"), out.stdout).unwrap();
+        fs::write(
+            dir.0.join("app.json"),
+            r#"{"expo":{"ios":{"bundleIdentifier":"com.example.app"}}}"#,
+        )
+        .unwrap();
+        let p = json!({ "ascApiKeyId": "KEY123", "ascApiKeyIssuerId": "iss", "ascApiKeyPath": "key.p8" });
+        assert_eq!(asc_latest(&dir.0, &p, &base).unwrap(), 12);
     }
 
     /// Minimal self-deleting temp dir, to avoid a dev-dependency for two tests.
