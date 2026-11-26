@@ -37,10 +37,12 @@ Each build job:
    profiles: Apple caps Distribution certificates per account. The team is
    `LAUNCHBAY_APPLE_TEAM_ID`, else `appleTeamId` from eas.json's submit profiles, else the team
    on the keychain's distribution certificate.
-   Android: `gradlew :app:bundleRelease` (or `assembleRelease` for `--apk`). Set
-   `LAUNCHBAY_ANDROID_KEYSTORE`, `_KEYSTORE_PASSWORD`, `_KEY_ALIAS` (and optionally `_KEY_PASSWORD`)
-   to sign with your upload key; otherwise the project's own release config is used, which for the
-   Expo template is the debug key.
+   Android: `gradlew :app:bundleRelease` (or `assembleRelease` for `--apk`), signed with the upload
+   key from the project's `credentials.json` (the layout `eas-cli credentials` and `appsign install`
+   write: `android.keystore.keystorePath`, `keystorePassword`, `keyAlias`, `keyPassword`), so each
+   app gets its own key. Without one, `LAUNCHBAY_ANDROID_KEYSTORE`, `_KEYSTORE_PASSWORD`,
+   `_KEY_ALIAS` (and optionally `_KEY_PASSWORD`) on the daemon are used; without those, the
+   project's own release config, which for the Expo template is the debug key.
 5. Copies the artifact to `~/.launchbay/artifacts/<job>/`; the workdir is deleted when the job ends.
 
 From an eas.json profile it reads `extends`, `env`, `distribution` (`internal` exports for release
