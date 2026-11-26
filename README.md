@@ -126,8 +126,25 @@ Tailwind through Uniwind. It shows the queue live, streams the selected job's lo
 builds (with a folder picker), cancel, retry and submit.
 
 ```bash
-launchbay daemon &         # the app connects to 127.0.0.1:7717 and reconnects if it restarts
+cargo install --path .        # launchbay on PATH, at a path that survives `cargo clean`
+launchbay service install     # the daemon as a launchd agent: at login, restarted if it dies
 cd app && bun install
+bun run package               # build/release/Launchbay.app: self-contained, ad hoc signed
+```
+
+Drag `Launchbay.app` into Applications. It connects to `127.0.0.1:7717` and reconnects whenever
+the daemon restarts. It doesn't start the daemon itself: launched from Finder, it has macOS's bare
+GUI environment, with no Homebrew on PATH and none of your `LAUNCHBAY_*` settings, so builds
+would fail. `launchbay service install` captures `PATH`, `JAVA_HOME`, `ANDROID_HOME`,
+`ANDROID_SDK_ROOT` and every `LAUNCHBAY_*` variable from the shell you run it in into
+`~/Library/LaunchAgents/com.vincentvella.launchbay.daemon.plist`; rerun it after changing them.
+Arguments after `--` go to the daemon (`launchbay service install -- --limit android=2`). The
+log is `~/.launchbay/daemon.log`; `launchbay service uninstall` removes the agent.
+
+The first `bun run package` compiles an optimized host into `app/.basalt/build-release`, which
+takes a while; later runs reuse it. For development, run against Metro instead:
+
+```bash
 bun run macos -- --build   # first run compiles Hermes and React Native: tens of minutes
 bun run macos              # later runs
 ```
