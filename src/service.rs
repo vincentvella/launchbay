@@ -146,13 +146,11 @@ mod tests {
         assert!(p.contains("<string>android=2</string>"));
         let f = std::env::temp_dir().join(format!("launchbay-plist-{}.plist", std::process::id()));
         fs::write(&f, &p).unwrap();
-        let ok = Command::new("plutil")
-            .arg("-lint")
-            .arg(&f)
-            .status()
-            .unwrap()
-            .success();
+        // plutil is macOS-only; CI's Linux runner checks the escaping above and skips this.
+        let lint = Command::new("plutil").arg("-lint").arg(&f).status();
         let _ = fs::remove_file(&f);
-        assert!(ok, "plutil rejected:\n{p}");
+        if let Ok(status) = lint {
+            assert!(status.success(), "plutil rejected:\n{p}");
+        }
     }
 }
