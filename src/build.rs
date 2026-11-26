@@ -168,7 +168,7 @@ pub fn run(a: BuildArgs) -> Result<PathBuf> {
             let team = apple_team(&a.project, &a.profile);
             build_ios(&app, &profile, &out, &env, bare, build_number, &team)?
         }
-        "android" => build_android(&app, &profile, &out, &env, build_number)?,
+        "android" => build_android(&app, &a.project, &profile, &out, &env, build_number)?,
         p => bail!("unknown platform {p:?}"),
     };
     step(&format!("artifact: {}", artifact.display()));
@@ -435,6 +435,7 @@ fn default_scheme(workspace: &Path) -> Result<String> {
 
 fn build_android(
     app: &Path,
+    project: &Path,
     p: &Profile,
     out: &Path,
     env: &HashMap<String, String>,
@@ -455,33 +456,22 @@ fn build_android(
     cmd.push("--no-daemon".into());
 
     let mut env = env.clone();
-    match std::env::var("LAUNCHBAY_ANDROID_KEYSTORE") {
-        Ok(keystore) => {
-            let need = |k: &str| {
-                std::env::var(k).with_context(|| {
-                    format!("LAUNCHBAY_ANDROID_KEYSTORE is set, so {k} is required")
-                })
-            };
-            let store_pw = need("LAUNCHBAY_ANDROID_KEYSTORE_PASSWORD")?;
-            let key_pw = std::env::var("LAUNCHBAY_ANDROID_KEY_PASSWORD")
-                .unwrap_or_else(|_| store_pw.clone());
+    match upload_key(project)? {
+        Some((source, key)) => {
+            println!("signing with the upload key from {source}");
             // Android Studio's injected-signing properties, passed through the environment so the
             // passwords never appear in `ps`.
-            for (k, v) in [
-                ("store.file", keystore),
-                ("store.password", store_pw),
-                ("key.alias", need("LAUNCHBAY_ANDROID_KEY_ALIAS")?),
-                ("key.password", key_pw),
-            ] {
+            for (k, v) in key {
                 env.insert(
                     format!("ORG_GRADLE_PROJECT_android.injected.signing.{k}"),
                     v,
                 );
             }
         }
-        Err(_) => println!(
-            "note: no LAUNCHBAY_ANDROID_KEYSTORE set, so this is signed with the project's own release \
-             config (the Expo template uses the debug key, which Play rejects)"
+        None => println!(
+            "note: no credentials.json with an android keystore and no LAUNCHBAY_ANDROID_KEYSTORE, so \
+             this is signed with the project's own release config (the Expo template uses the debug \
+             key, which Play rejects)"
         ),
     }
 
@@ -509,6 +499,68 @@ fn build_android(
     let dest = out.join(built.file_name().unwrap());
     fs::copy(&built, &dest)?;
     Ok(dest)
+}
+
+type UploadKey = [(&'static str, String); 4];
+
+/// The Android upload key as Gradle's injected-signing values, and where it came from. The
+/// project's own credentials.json comes first (the layout `eas-cli credentials` and `appsign
+/// install` write, read from the project rather than the workdir since it is gitignored), so one
+/// daemon signs each app with its own key; the LAUNCHBAY_ANDROID_* env is the fallback.
+fn upload_key(project: &Path) -> Result<Option<(String, UploadKey)>> {
+    let file = project.join("credentials.json");
+    if let Ok(text) = fs::read_to_string(&file) {
+        let json: Value =
+            serde_json::from_str(&text).with_context(|| format!("parsing {}", file.display()))?;
+        let k = &json["android"]["keystore"];
+        if !k.is_null() {
+            let field = |name: &str| {
+                k[name].as_str().map(String::from).with_context(|| {
+                    format!("{}: android.keystore.{name} is missing", file.display())
+                })
+            };
+            let path = project.join(field("keystorePath")?);
+            if !path.is_file() {
+                bail!(
+                    "{}: keystore {} does not exist",
+                    file.display(),
+                    path.display()
+                );
+            }
+            let store_pw = field("keystorePassword")?;
+            return Ok(Some((
+                file.display().to_string(),
+                [
+                    ("store.file", path.display().to_string()),
+                    (
+                        "key.password",
+                        field("keyPassword").unwrap_or_else(|_| store_pw.clone()),
+                    ),
+                    ("store.password", store_pw),
+                    ("key.alias", field("keyAlias")?),
+                ],
+            )));
+        }
+    }
+    let Ok(keystore) = std::env::var("LAUNCHBAY_ANDROID_KEYSTORE") else {
+        return Ok(None);
+    };
+    let need = |k: &str| {
+        std::env::var(k)
+            .with_context(|| format!("LAUNCHBAY_ANDROID_KEYSTORE is set, so {k} is required"))
+    };
+    let store_pw = need("LAUNCHBAY_ANDROID_KEYSTORE_PASSWORD")?;
+    let key_pw =
+        std::env::var("LAUNCHBAY_ANDROID_KEY_PASSWORD").unwrap_or_else(|_| store_pw.clone());
+    Ok(Some((
+        "LAUNCHBAY_ANDROID_KEYSTORE".into(),
+        [
+            ("store.file", keystore),
+            ("store.password", store_pw),
+            ("key.alias", need("LAUNCHBAY_ANDROID_KEY_ALIAS")?),
+            ("key.password", key_pw),
+        ],
+    )))
 }
 
 /// Replaces the number on the first `versionCode N` line (Groovy DSL, as Expo's template writes it).
@@ -744,6 +796,35 @@ mod tests {
             "ios"
         ));
         assert!(!auto_increment(&json!({}), "ios"));
+    }
+
+    #[test]
+    fn upload_key_reads_project_credentials_json() {
+        let dir = std::env::temp_dir().join(format!("lb-upload-key-{}", std::process::id()));
+        fs::create_dir_all(dir.join("credentials/android")).unwrap();
+        // No file at all: falls through to the env (unset in tests), so None.
+        if std::env::var("LAUNCHBAY_ANDROID_KEYSTORE").is_err() {
+            assert!(upload_key(&dir).unwrap().is_none());
+        }
+        let creds = r#"{"android":{"keystore":{"keystorePath":"credentials/android/keystore.jks","keystorePassword":"sp","keyAlias":"upload"}}}"#;
+        fs::write(dir.join("credentials.json"), creds).unwrap();
+        assert!(
+            upload_key(&dir).is_err(),
+            "missing keystore file must fail, not sign with debug"
+        );
+        fs::write(dir.join("credentials/android/keystore.jks"), b"x").unwrap();
+        let (source, key) = upload_key(&dir).unwrap().unwrap();
+        assert!(source.ends_with("credentials.json"));
+        let get = |k: &str| key.iter().find(|(n, _)| *n == k).unwrap().1.clone();
+        assert_eq!(
+            get("store.file"),
+            dir.join("credentials/android/keystore.jks")
+                .display()
+                .to_string()
+        );
+        assert_eq!(get("key.password"), "sp"); // defaults to the store password, like the env path
+        assert_eq!(get("key.alias"), "upload");
+        fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]
