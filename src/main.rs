@@ -39,6 +39,9 @@ enum Cmd {
         /// Max concurrent jobs for lanes without a --limit
         #[arg(long, default_value_t = 1)]
         default_limit: usize,
+        /// Don't post a macOS notification when a job succeeds or fails
+        #[arg(long)]
+        no_notify: bool,
     },
     /// Queue a command: launchbay add --lane ios -- <cmd> [args...]
     Add {
@@ -153,6 +156,7 @@ fn main() -> Result<()> {
         Cmd::Daemon {
             limits,
             default_limit,
+            no_notify,
         } => {
             let home = home();
             fs::DirBuilder::new()
@@ -161,7 +165,13 @@ fn main() -> Result<()> {
                 .create(&home)?;
             let mut map = HashMap::from([("ios".to_string(), 1)]);
             map.extend(limits);
-            tokio::runtime::Runtime::new()?.block_on(daemon::run(home, port, map, default_limit))
+            tokio::runtime::Runtime::new()?.block_on(daemon::run(
+                home,
+                port,
+                map,
+                default_limit,
+                !no_notify,
+            ))
         }
         Cmd::Add { lane, at, cwd, cmd } => {
             let cwd = fs::canonicalize(cwd.unwrap_or(std::env::current_dir()?))?;
@@ -455,7 +465,7 @@ fn print_jobs(jobs: &Vec<Job>) {
 }
 
 /// Build and submit jobs run launchbay itself; show them as `build ios (production)` rather than argv.
-fn display_cmd(cmd: &[String]) -> String {
+pub(crate) fn display_cmd(cmd: &[String]) -> String {
     let arg = |name: &str| {
         cmd.iter()
             .position(|a| a == name)

@@ -23,7 +23,7 @@ lb() { "$BIN" "$@"; }
 fail() { echo "FAIL: $*"; lb ls || true; exit 1; }
 ok() { echo "ok - $*"; }
 start() {
-  "$BIN" daemon --limit android=2 >>"$LAUNCHBAY_HOME/daemon.log" 2>&1 &
+  "$BIN" daemon --no-notify --limit android=2 >>"$LAUNCHBAY_HOME/daemon.log" 2>&1 &
   DPID=$!
   for _ in $(seq 100); do lb ls >/dev/null 2>&1 && return; sleep 0.1; done
   cat "$LAUNCHBAY_HOME/daemon.log"; fail "daemon did not start"

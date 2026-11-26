@@ -30,6 +30,7 @@ pub struct Daemon {
     db: Mutex<Db>,
     limits: HashMap<String, usize>,
     default_limit: usize,
+    notify: bool,
     token: String,
     home: PathBuf,
     port: u16,
@@ -64,6 +65,7 @@ pub async fn run(
     port: u16,
     limits: HashMap<String, usize>,
     default_limit: usize,
+    notify: bool,
 ) -> Result<()> {
     // Bind before touching the db so a second daemon can't "recover" the first one's jobs.
     let listener = tokio::net::TcpListener::bind(("127.0.0.1", port))
@@ -79,6 +81,7 @@ pub async fn run(
         db: Mutex::new(db),
         limits,
         default_limit,
+        notify,
         token: crate::load_or_create_token(&home)?,
         home,
         port,
@@ -105,6 +108,35 @@ pub async fn run(
     );
     axum::serve(listener, app).await?;
     Ok(())
+}
+
+/// A macOS notification, so a finished build doesn't need the app open to be noticed.
+fn notify(j: &Job) {
+    let project = FsPath::new(&j.cwd)
+        .file_name()
+        .map(|f| f.to_string_lossy().into_owned())
+        .unwrap_or_default();
+    let title = format!("{project}: job {} {}", j.id, j.status);
+    let body = crate::display_cmd(&j.cmd);
+    // Text goes in as argv, never spliced into the script, so job text can't inject AppleScript.
+    let spawned = std::process::Command::new("osascript")
+        .args([
+            "-e",
+            "on run argv",
+            "-e",
+            "display notification (item 2 of argv) with title (item 1 of argv)",
+            "-e",
+            "end run",
+        ])
+        .args([&title, &body])
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn();
+    match spawned {
+        // Reap it off the runtime so it doesn't linger as a zombie.
+        Ok(mut c) => drop(std::thread::spawn(move || c.wait())),
+        Err(e) => eprintln!("job {}: notification failed: {e}", j.id),
+    }
 }
 
 /// Jobs left `running` by a daemon that died: stop their process group and mark them failed.
@@ -237,6 +269,12 @@ fn spawn(d: &S, j: &Job) -> Result<i32> {
                 let _ = db.set_artifact(id, &a.to_string_lossy());
             }
             d.emit(&db, id);
+            if d.notify
+                && status != "canceled"
+                && let Ok(Some(j)) = db.get(id)
+            {
+                notify(&j);
+            }
         }
         // A build workdir holds node_modules, Pods and native build output: gigabytes.
         let work = d.home.join("work").join(id.to_string());
