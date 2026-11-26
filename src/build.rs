@@ -486,11 +486,16 @@ fn build_android(
     }
 
     if let Some(n) = build_number {
-        // Android Studio's override; wins over versionCode in build.gradle for every output.
-        env.insert(
-            "ORG_GRADLE_PROJECT_android.injected.version.code".into(),
-            n.to_string(),
-        );
+        // Rewritten in the workdir's build.gradle, as EAS does: Android Studio's
+        // android.injected.version.code only reaches APK outputs, so a bundle kept the old number.
+        let gradle = android.join("app/build.gradle");
+        let src =
+            fs::read_to_string(&gradle).with_context(|| format!("reading {}", gradle.display()))?;
+        fs::write(
+            &gradle,
+            set_version_code(&src, n).context("no versionCode in android/app/build.gradle")?,
+        )?;
+        println!("versionCode {n}");
     }
     step(&format!("gradle {task}"));
     sh(cmd, &android, &env)?;
@@ -504,6 +509,27 @@ fn build_android(
     let dest = out.join(built.file_name().unwrap());
     fs::copy(&built, &dest)?;
     Ok(dest)
+}
+
+/// Replaces the number on the first `versionCode N` line (Groovy DSL, as Expo's template writes it).
+fn set_version_code(gradle: &str, n: u64) -> Option<String> {
+    let mut done = false;
+    let lines: Vec<String> = gradle
+        .split_inclusive('\n')
+        .map(|line| {
+            let t = line.trim_start();
+            match t.strip_prefix("versionCode") {
+                Some(rest) if !done && rest.trim().trim_end_matches(';').parse::<u64>().is_ok() => {
+                    done = true;
+                    let indent = &line[..line.len() - t.len()];
+                    let nl = if line.ends_with('\n') { "\n" } else { "" };
+                    format!("{indent}versionCode {n}{nl}")
+                }
+                _ => line.to_string(),
+            }
+        })
+        .collect();
+    done.then(|| lines.concat())
 }
 
 enum PackageManager {
@@ -718,6 +744,16 @@ mod tests {
             "ios"
         ));
         assert!(!auto_increment(&json!({}), "ios"));
+    }
+
+    #[test]
+    fn set_version_code_rewrites_first_line_only() {
+        let src = "android {\n    defaultConfig {\n        versionCode 1\n        versionName \"1.0.0\"\n    }\n}\n// versionCode 9\n";
+        let out = set_version_code(src, 42).unwrap();
+        assert!(out.contains("        versionCode 42\n"));
+        assert!(out.contains("// versionCode 9"));
+        assert_eq!(out.len(), src.len() + 1);
+        assert!(set_version_code("android {}\n", 2).is_none());
     }
 
     #[test]
