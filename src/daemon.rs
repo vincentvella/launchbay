@@ -276,9 +276,6 @@ fn spawn(d: &S, j: &Job) -> Result<i32> {
                 notify(&j);
             }
         }
-        // A build workdir holds node_modules, Pods and native build output: gigabytes.
-        let work = d.home.join("work").join(id.to_string());
-        let _ = tokio::task::spawn_blocking(move || std::fs::remove_dir_all(work)).await;
         d.wake.notify_one();
     });
     Ok(pid)
