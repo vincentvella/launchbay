@@ -97,49 +97,108 @@ fn asc_credentials(p: &Value) -> Result<(String, String)> {
 
 const ASC_API: &str = "https://api.appstoreconnect.apple.com";
 
-fn asc_latest(project: &Path, p: &Value, api: &str) -> Result<u64> {
-    let (key_id, issuer) = asc_credentials(p)?;
-    let key_path = match setting("LAUNCHBAY_ASC_KEY_PATH", &p["ascApiKeyPath"]) {
-        Some(k) => project.join(k),
-        None => default_p8(project, &key_id)?,
-    };
-    let pem = fs::read(&key_path).with_context(|| format!("reading {}", key_path.display()))?;
-    let key = jsonwebtoken::EncodingKey::from_ec_pem(&pem)
-        .with_context(|| format!("{} is not an App Store Connect .p8 key", key_path.display()))?;
-    let mut header = jsonwebtoken::Header::new(jsonwebtoken::Algorithm::ES256);
-    header.kid = Some(key_id);
-    let now = SystemTime::now().duration_since(UNIX_EPOCH)?.as_secs();
-    let claims =
-        json!({ "iss": issuer, "iat": now, "exp": now + 600, "aud": "appstoreconnect-v1" });
-    let auth = format!("Bearer {}", jsonwebtoken::encode(&header, &claims, &key)?);
-    let http = agent();
-    let get =
-        |url: String, what: &str| read(http.get(&url).header("Authorization", &auth).call(), what);
+/// An App Store Connect API client for one app.
+struct Asc {
+    http: ureq::Agent,
+    auth: String,
+    api: String,
+    app: String,
+}
 
-    let app = match p["ascAppId"]
-        .as_str()
-        .map(String::from)
-        .or(p["ascAppId"].as_u64().map(|n| n.to_string()))
-    {
-        Some(id) => id,
-        None => {
-            let bundle = app_json(project, "/expo/ios/bundleIdentifier").context(
-                "no ios.bundleIdentifier in app.json; set ascAppId in eas.json's submit profile",
-            )?;
-            let apps = get(
-                format!("{api}/v1/apps?filter%5BbundleId%5D={bundle}"),
-                "looking up the app",
-            )?;
-            apps["data"][0]["id"]
-                .as_str()
-                .with_context(|| format!("no App Store Connect app with bundle id {bundle}"))?
-                .to_string()
+impl Asc {
+    fn connect(project: &Path, p: &Value, api: &str) -> Result<Self> {
+        let (key_id, issuer) = asc_credentials(p)?;
+        let key_path = match setting("LAUNCHBAY_ASC_KEY_PATH", &p["ascApiKeyPath"]) {
+            Some(k) => project.join(k),
+            None => default_p8(project, &key_id)?,
+        };
+        let pem = fs::read(&key_path).with_context(|| format!("reading {}", key_path.display()))?;
+        let key = jsonwebtoken::EncodingKey::from_ec_pem(&pem).with_context(|| {
+            format!("{} is not an App Store Connect .p8 key", key_path.display())
+        })?;
+        let mut header = jsonwebtoken::Header::new(jsonwebtoken::Algorithm::ES256);
+        header.kid = Some(key_id);
+        let now = SystemTime::now().duration_since(UNIX_EPOCH)?.as_secs();
+        let claims =
+            json!({ "iss": issuer, "iat": now, "exp": now + 1200, "aud": "appstoreconnect-v1" });
+        let mut asc = Self {
+            http: agent(),
+            auth: format!("Bearer {}", jsonwebtoken::encode(&header, &claims, &key)?),
+            api: api.to_string(),
+            app: String::new(),
+        };
+        asc.app = match p["ascAppId"]
+            .as_str()
+            .map(String::from)
+            .or(p["ascAppId"].as_u64().map(|n| n.to_string()))
+        {
+            Some(id) => id,
+            None => {
+                let bundle = app_json(project, "/expo/ios/bundleIdentifier").context(
+                    "no ios.bundleIdentifier in app.json; set ascAppId in eas.json's submit profile",
+                )?;
+                let apps = asc.get(
+                    &format!("/v1/apps?filter%5BbundleId%5D={bundle}"),
+                    "looking up the app",
+                )?;
+                apps["data"][0]["id"]
+                    .as_str()
+                    .with_context(|| format!("no App Store Connect app with bundle id {bundle}"))?
+                    .to_string()
+            }
+        };
+        Ok(asc)
+    }
+
+    fn get(&self, path: &str, what: &str) -> Result<Value> {
+        read(
+            self.http
+                .get(&format!("{}{path}", self.api))
+                .header("Authorization", &self.auth)
+                .call(),
+            what,
+        )
+    }
+
+    fn post(&self, path: &str, body: Value, what: &str) -> Result<Value> {
+        write_hint(read(
+            self.http
+                .post(&format!("{}{path}", self.api))
+                .header("Authorization", &self.auth)
+                .send_json(body),
+            what,
+        ))
+    }
+
+    fn patch(&self, path: &str, body: Value, what: &str) -> Result<Value> {
+        write_hint(read(
+            self.http
+                .patch(&format!("{}{path}", self.api))
+                .header("Authorization", &self.auth)
+                .send_json(body),
+            what,
+        ))
+    }
+}
+
+/// Uploading and reading work with a Developer key; changing versions and submitting don't.
+fn write_hint(r: Result<Value>) -> Result<Value> {
+    r.map_err(|e| {
+        if e.to_string().contains("HTTP 403") {
+            anyhow::anyhow!("{e:#}\nThe App Store Connect API key needs the App Manager or Admin role for this (Users and Access > Integrations).")
+        } else {
+            e
         }
-    };
+    })
+}
+
+fn asc_latest(project: &Path, p: &Value, api: &str) -> Result<u64> {
+    let asc = Asc::connect(project, p, api)?;
     // Build numbers only have to grow, not be contiguous, so the newest 200 uploads are enough.
-    let builds = get(
-        format!(
-            "{api}/v1/builds?filter%5Bapp%5D={app}&sort=-uploadedDate&limit=200&fields%5Bbuilds%5D=version"
+    let builds = asc.get(
+        &format!(
+            "/v1/builds?filter%5Bapp%5D={}&sort=-uploadedDate&limit=200&fields%5Bbuilds%5D=version",
+            asc.app
         ),
         "listing builds",
     )?;
@@ -150,6 +209,145 @@ fn asc_latest(project: &Path, p: &Value, api: &str) -> Result<u64> {
         .filter_map(|b| b["attributes"]["version"].as_str()?.parse::<u64>().ok())
         .max()
         .unwrap_or(0))
+}
+
+/// Version states in which a build can still be attached and the version submitted.
+const EDITABLE: [&str; 5] = [
+    "PREPARE_FOR_SUBMISSION",
+    "DEVELOPER_REJECTED",
+    "REJECTED",
+    "METADATA_REJECTED",
+    "INVALID_BINARY",
+];
+
+/// Sends a processed build to App Review: finds or creates the App Store version for its
+/// version string, attaches the build, and submits it. Metadata (screenshots, description,
+/// what's new) must already be filled in App Store Connect; Apple's error says what's missing.
+fn asc_review(a: &PromoteArgs, project: &Path, p: &Value, api: &str) -> Result<()> {
+    let asc = Asc::connect(project, p, api)?;
+    let app = asc.app.clone();
+    let mut q = format!(
+        "/v1/builds?filter%5Bapp%5D={app}&filter%5BprocessingState%5D=VALID&sort=-uploadedDate&limit=1&include=preReleaseVersion"
+    );
+    if let Some(n) = a.version_code {
+        q.push_str(&format!("&filter%5Bversion%5D={n}"));
+    }
+    let builds = asc.get(&q, "finding the build")?;
+    let build = &builds["data"][0];
+    let build_id = build["id"].as_str().with_context(|| match a.version_code {
+        Some(n) => format!("no processed build {n} on App Store Connect"),
+        None => "no processed build on App Store Connect".into(),
+    })?;
+    let pre = &build["relationships"]["preReleaseVersion"]["data"]["id"];
+    let version = builds["included"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .find(|i| i["id"] == *pre)
+        .and_then(|i| i["attributes"]["version"].as_str())
+        .context("App Store Connect returned the build without its version")?
+        .to_string();
+    let number = build["attributes"]["version"].as_str().unwrap_or("?");
+
+    let versions = asc.get(
+        &format!("/v1/apps/{app}/appStoreVersions?filter%5Bplatform%5D=IOS&limit=200"),
+        "listing App Store versions",
+    )?;
+    let versions = versions["data"].as_array().cloned().unwrap_or_default();
+    let state = |v: &Value| {
+        v["attributes"]["appVersionState"]
+            .as_str()
+            .or(v["attributes"]["appStoreState"].as_str())
+            .unwrap_or("")
+            .to_string()
+    };
+    let id_of = |v: &Value| {
+        v["id"]
+            .as_str()
+            .map(String::from)
+            .context("version without an id")
+    };
+    let exact = versions
+        .iter()
+        .find(|v| v["attributes"]["versionString"] == version.as_str());
+    // Apple keeps at most one editable version, e.g. the "1.0" made with the app.
+    let editable = versions
+        .iter()
+        .find(|v| EDITABLE.contains(&state(v).as_str()));
+    let version_id = match (exact, editable) {
+        (Some(v), _) if EDITABLE.contains(&state(v).as_str()) => id_of(v)?,
+        (Some(v), _) => bail!(
+            "App Store version {version} is {}; bump the app version to submit a new one",
+            state(v)
+        ),
+        (None, Some(v)) => {
+            let id = id_of(v)?;
+            println!(
+                "==> Renaming App Store version {} to {version}",
+                v["attributes"]["versionString"].as_str().unwrap_or("?")
+            );
+            asc.patch(
+                &format!("/v1/appStoreVersions/{id}"),
+                json!({ "data": { "type": "appStoreVersions", "id": id, "attributes": { "versionString": version } } }),
+                "renaming the App Store version",
+            )?;
+            id
+        }
+        (None, None) => {
+            println!("==> Creating App Store version {version}");
+            let v = asc.post(
+                "/v1/appStoreVersions",
+                json!({ "data": { "type": "appStoreVersions",
+                    "attributes": { "platform": "IOS", "versionString": version },
+                    "relationships": { "app": { "data": { "type": "apps", "id": app } } } } }),
+                "creating the App Store version",
+            )?;
+            v["data"]["id"]
+                .as_str()
+                .context("created version without an id")?
+                .to_string()
+        }
+    };
+
+    println!("==> Attaching build {number} to version {version}");
+    asc.patch(
+        &format!("/v1/appStoreVersions/{version_id}/relationships/build"),
+        json!({ "data": { "type": "builds", "id": build_id } }),
+        "attaching the build",
+    )?;
+
+    // Apple allows one open submission per platform; reuse it (e.g. left by a failed run).
+    let open = asc.get(
+        &format!("/v1/reviewSubmissions?filter%5Bapp%5D={app}&filter%5Bplatform%5D=IOS&filter%5Bstate%5D=READY_FOR_REVIEW"),
+        "listing review submissions",
+    )?;
+    let submission = match open["data"][0]["id"].as_str() {
+        Some(id) => id.to_string(),
+        None => asc.post(
+            "/v1/reviewSubmissions",
+            json!({ "data": { "type": "reviewSubmissions", "attributes": { "platform": "IOS" },
+                    "relationships": { "app": { "data": { "type": "apps", "id": app } } } } }),
+            "creating the review submission",
+        )?["data"]["id"]
+            .as_str()
+            .context("created submission without an id")?
+            .to_string(),
+    };
+    asc.post(
+        "/v1/reviewSubmissionItems",
+        json!({ "data": { "type": "reviewSubmissionItems", "relationships": {
+            "reviewSubmission": { "data": { "type": "reviewSubmissions", "id": submission } },
+            "appStoreVersion": { "data": { "type": "appStoreVersions", "id": version_id } } } } }),
+        "adding the version to the review submission",
+    )?;
+    println!("==> Submitting {version} ({number}) for App Review");
+    asc.patch(
+        &format!("/v1/reviewSubmissions/{submission}"),
+        json!({ "data": { "type": "reviewSubmissions", "id": submission, "attributes": { "submitted": true } } }),
+        "submitting for review",
+    )?;
+    println!("\n==> Waiting for review");
+    Ok(())
 }
 
 /// Where altool looks for AuthKey_<id>.p8 when no path is given.
@@ -366,22 +564,22 @@ fn android(a: &SubmitArgs, p: &Value, api: &str) -> Result<()> {
 
 #[derive(clap::Args, Clone)]
 pub struct PromoteArgs {
-    /// android: move a release to a Play track
-    #[arg(long, value_parser = ["android"])]
+    /// android: move a release to a Play track; ios: send a build to App Review
+    #[arg(long, value_parser = ["android", "ios"])]
     pub platform: String,
-    /// The track to release to: internal, alpha, beta, production or a custom track
+    /// android: internal, alpha, beta, production or a custom track; ios: app-store
     #[arg(long)]
     pub to: String,
-    /// Take the newest release on this track
+    /// android: take the newest release on this track
     #[arg(long, default_value = "internal", conflicts_with = "version_code")]
     pub from: String,
-    /// Release this version code instead of the --from track's newest
-    #[arg(long)]
+    /// The version code (android) or build number (ios) instead of the newest
+    #[arg(long, visible_alias = "build-number")]
     pub version_code: Option<u64>,
-    /// Staged rollout to this fraction of users (0 < f <= 1); 1 completes a staged rollout
+    /// android: staged rollout to this fraction of users (0 < f <= 1); 1 completes a staged rollout
     #[arg(long, value_parser = parse_fraction)]
     pub rollout: Option<f64>,
-    /// Release status, e.g. draft (required while the app has never been published)
+    /// android: release status, e.g. draft (required while the app has never been published)
     #[arg(long)]
     pub status: Option<String>,
     /// Submit profile from eas.json, for credentials and changesNotSentForReview
@@ -429,6 +627,17 @@ fn parse_fraction(s: &str) -> Result<f64, String> {
 pub fn promote(a: &PromoteArgs) -> Result<()> {
     let project = a.project.clone().unwrap_or(std::env::current_dir()?);
     let profile = crate::build::load_section(&project, "submit", &a.profile)?;
+    if a.platform == "ios" {
+        if a.to != "app-store" {
+            bail!(
+                "on ios, --to is app-store (App Review); TestFlight is where uploads already land"
+            );
+        }
+        if a.rollout.is_some() || a.status.is_some() {
+            bail!("--rollout and --status are for android");
+        }
+        return asc_review(a, &project, &profile["ios"], ASC_API);
+    }
     play_promote(a, &project, &profile["android"], PLAY_API)
 }
 
@@ -663,6 +872,49 @@ mod tests {
                         StatusCode::OK,
                         json!({ "tracks": [{ "track": "internal", "releases": [{ "versionCodes": ["7"] }] }] }),
                     ),
+                    ("GET", p) if p.contains("processingState%5D=VALID") => {
+                        assert!(p.contains("filter%5Bapp%5D=123"));
+                        reply(
+                            StatusCode::OK,
+                            json!({ "data": [{ "id": "b1", "attributes": { "version": "12" },
+                                "relationships": { "preReleaseVersion": { "data": { "id": "p1" } } } }],
+                                "included": [{ "type": "preReleaseVersions", "id": "p1", "attributes": { "version": "1.2.0" } }] }),
+                        )
+                    }
+                    ("GET", "/v1/apps/123/appStoreVersions?filter%5Bplatform%5D=IOS&limit=200") => reply(
+                        StatusCode::OK,
+                        json!({ "data": [
+                            { "id": "v0", "attributes": { "versionString": "1.1.0", "appVersionState": "READY_FOR_DISTRIBUTION" } },
+                            { "id": "v1", "attributes": { "versionString": "1.0", "appVersionState": "PREPARE_FOR_SUBMISSION" } },
+                        ] }),
+                    ),
+                    ("PATCH", "/v1/appStoreVersions/v1") => {
+                        let v: Value = serde_json::from_slice(&body).unwrap();
+                        assert_eq!(v["data"]["attributes"]["versionString"], "1.2.0");
+                        reply(StatusCode::OK, v)
+                    }
+                    ("PATCH", "/v1/appStoreVersions/v1/relationships/build") => {
+                        let v: Value = serde_json::from_slice(&body).unwrap();
+                        assert_eq!(v["data"]["id"], "b1");
+                        (StatusCode::NO_CONTENT, String::new())
+                    }
+                    ("GET", p) if p.starts_with("/v1/reviewSubmissions?") => {
+                        reply(StatusCode::OK, json!({ "data": [] }))
+                    }
+                    ("POST", "/v1/reviewSubmissions") => {
+                        reply(StatusCode::CREATED, json!({ "data": { "id": "s1" } }))
+                    }
+                    ("POST", "/v1/reviewSubmissionItems") => {
+                        let v: Value = serde_json::from_slice(&body).unwrap();
+                        assert_eq!(v["data"]["relationships"]["appStoreVersion"]["data"]["id"], "v1");
+                        assert_eq!(v["data"]["relationships"]["reviewSubmission"]["data"]["id"], "s1");
+                        reply(StatusCode::CREATED, json!({ "data": { "id": "i1" } }))
+                    }
+                    ("PATCH", "/v1/reviewSubmissions/s1") => {
+                        let v: Value = serde_json::from_slice(&body).unwrap();
+                        assert_eq!(v["data"]["attributes"]["submitted"], true);
+                        reply(StatusCode::OK, v)
+                    }
                     ("GET", p) if p.starts_with("/v1/apps?filter%5BbundleId%5D=com.example.app") => {
                         reply(StatusCode::OK, json!({ "data": [{ "id": "123" }] }))
                     }
@@ -847,9 +1099,7 @@ mod tests {
         );
     }
 
-    #[test]
-    fn asc_latest_finds_app_by_bundle_id_and_takes_max() {
-        let (base, _calls, _rt) = fake_play(false);
+    fn asc_fixture() -> (tempdir::Dir, Value) {
         let dir = tempdir::Dir::new();
         let out = Command::new("openssl")
             .args([
@@ -869,7 +1119,39 @@ mod tests {
         )
         .unwrap();
         let p = json!({ "ascApiKeyId": "KEY123", "ascApiKeyIssuerId": "iss", "ascApiKeyPath": "key.p8" });
+        (dir, p)
+    }
+
+    #[test]
+    fn asc_latest_finds_app_by_bundle_id_and_takes_max() {
+        let (base, _calls, _rt) = fake_play(false);
+        let (dir, p) = asc_fixture();
         assert_eq!(asc_latest(&dir.0, &p, &base).unwrap(), 12);
+    }
+
+    #[test]
+    fn asc_review_renames_editable_version_attaches_build_and_submits() {
+        let (base, calls, _rt) = fake_play(false);
+        let (dir, p) = asc_fixture();
+        let mut a = promote_args("app-store", None);
+        a.platform = "ios".into();
+        asc_review(&a, &dir.0, &p, &base).unwrap();
+        let calls = calls.lock().unwrap();
+        let methods: Vec<&str> = calls.iter().map(|c| c.split('?').next().unwrap()).collect();
+        assert_eq!(
+            methods,
+            vec![
+                "GET /v1/apps",
+                "GET /v1/builds",
+                "GET /v1/apps/123/appStoreVersions",
+                "PATCH /v1/appStoreVersions/v1",
+                "PATCH /v1/appStoreVersions/v1/relationships/build",
+                "GET /v1/reviewSubmissions",
+                "POST /v1/reviewSubmissions",
+                "POST /v1/reviewSubmissionItems",
+                "PATCH /v1/reviewSubmissions/s1",
+            ]
+        );
     }
 
     /// Minimal self-deleting temp dir, to avoid a dev-dependency for two tests.

@@ -97,7 +97,7 @@ enum Cmd {
         #[arg(long)]
         at: Option<String>,
     },
-    /// Move an uploaded release to another Play track, or change its staged rollout
+    /// Move a release to another Play track or change its rollout, or send an iOS build to App Review
     Promote {
         #[command(flatten)]
         args: submit::PromoteArgs,

@@ -93,6 +93,8 @@ launchbay promote --platform android --to production                  # newest i
 launchbay promote --platform android --to production --rollout 0.1    # staged rollout to 10%
 launchbay promote --platform android --to production --rollout 0.5 --from production --at 09:00
 launchbay promote --platform android --to beta --version-code 42
+launchbay promote --platform ios --to app-store                       # newest processed build to App Review
+launchbay promote --platform ios --to app-store --build-number 7
 ```
 
 Moves a release that's already on Play to another track, in one edit, as a job on the
@@ -101,6 +103,14 @@ name and release notes, or `--version-code`. `--rollout` below 1 makes a staged 
 it later (with `--from production`), up to 1, widens or completes it. While the app has never
 been published, Play only accepts `--status draft` on production. Credentials and
 `changesNotSentForReview` come from the submit profile, as for uploads.
+
+On iOS it sends a TestFlight build (the newest processed one, or `--build-number`) to App Review,
+on the `ios-submit` lane: it attaches the build to the App Store version for its version string,
+renaming the editable version (such as the "1.0" App Store Connect makes with the app) or creating
+one if there is none, then submits. Store metadata (screenshots, description, what's new, export
+compliance) has to be filled in App Store Connect first; if anything is missing, the job fails with
+Apple's message. The version is released the way it's set in App Store Connect (automatically by
+default).
 
 ## Live updates
 
