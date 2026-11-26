@@ -132,6 +132,9 @@ HTTP on `127.0.0.1:7717`, authenticated with `Authorization: Bearer <token>` or 
 State lives in `~/.launchbay` (`LAUNCHBAY_HOME` overrides): `launchbay.db` (SQLite), `logs/<id>.log`,
 and `token`, the bearer token for the HTTP API on `127.0.0.1:7717` (`LAUNCHBAY_PORT`).
 
+When a job succeeds or fails, the daemon posts a macOS notification (project, job and what it
+ran), so a long build doesn't need the app open; `launchbay daemon --no-notify` turns that off.
+
 If the daemon dies mid-job, the next start marks that job failed and stops its process group.
 
 `scripts/e2e.sh` checks all of the above against a real daemon.
