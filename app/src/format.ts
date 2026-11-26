@@ -16,6 +16,10 @@ export function describeJob(job: Job): string {
     const flags = cmd.filter((a) => a === '--simulator' || a === '--apk' || a === '--submit').join(' ');
     return `build ${argAfter(cmd, '--platform')} (${argAfter(cmd, '--profile')}) ${flags}`.trim();
   }
+  if (cmd[1] === 'run-promote') {
+    const rollout = argAfter(cmd, '--rollout');
+    return `promote ${argAfter(cmd, '--platform')} to ${argAfter(cmd, '--to')}${rollout ? ` at ${rollout}` : ''} (${argAfter(cmd, '--profile')})`;
+  }
   if (cmd[1] === 'run-submit') {
     return `submit ${basename(argAfter(cmd, '--path'))} (${argAfter(cmd, '--profile')})`;
   }

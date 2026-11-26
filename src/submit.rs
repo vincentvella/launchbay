@@ -262,6 +262,33 @@ impl Play {
         )
     }
 
+    fn put_track(&self, id: &str, track: &str, release: Value) -> Result<()> {
+        let body = json!({ "track": track, "releases": [release] });
+        read(
+            self.http
+                .put(&format!("{}/{id}/tracks/{track}", self.edits))
+                .header("Authorization", &self.auth)
+                .send_json(body),
+            "updating track",
+        )?;
+        Ok(())
+    }
+
+    fn commit(&self, id: &str, p: &Value) -> Result<()> {
+        let mut url = format!("{}/{id}:commit", self.edits);
+        if let Some(b) = p["changesNotSentForReview"].as_bool() {
+            url.push_str(&format!("?changesNotSentForReview={b}"));
+        }
+        read(
+            self.http
+                .post(&url)
+                .header("Authorization", &self.auth)
+                .send_empty(),
+            "committing edit",
+        )?;
+        Ok(())
+    }
+
     /// Drops a draft edit, so it doesn't block the next upload.
     fn delete_edit(&self, id: &str) {
         let _ = self
@@ -292,7 +319,7 @@ fn android(a: &SubmitArgs, p: &Value, api: &str) -> Result<()> {
         http,
         auth,
         package,
-        edits,
+        ..
     } = &play;
     let id = play.create_edit()?;
 
@@ -325,25 +352,8 @@ fn android(a: &SubmitArgs, p: &Value, api: &str) -> Result<()> {
         if let Some(f) = rollout {
             release["userFraction"] = json!(f);
         }
-        let body = json!({ "track": track, "releases": [release] });
-        read(
-            http.put(&format!("{edits}/{id}/tracks/{track}"))
-                .header("Authorization", auth)
-                .send_json(body),
-            "updating track",
-        )?;
-
-        let mut commit = format!("{edits}/{id}:commit");
-        if let Some(b) = p["changesNotSentForReview"].as_bool() {
-            commit.push_str(&format!("?changesNotSentForReview={b}"));
-        }
-        read(
-            http.post(&commit)
-                .header("Authorization", auth)
-                .send_empty(),
-            "committing edit",
-        )?;
-        Ok(())
+        play.put_track(&id, track, release)?;
+        play.commit(&id, p)
     })();
 
     if result.is_err() {
@@ -352,6 +362,139 @@ fn android(a: &SubmitArgs, p: &Value, api: &str) -> Result<()> {
     result?;
     println!("\n==> Released to {track}");
     Ok(())
+}
+
+#[derive(clap::Args, Clone)]
+pub struct PromoteArgs {
+    /// android: move a release to a Play track
+    #[arg(long, value_parser = ["android"])]
+    pub platform: String,
+    /// The track to release to: internal, alpha, beta, production or a custom track
+    #[arg(long)]
+    pub to: String,
+    /// Take the newest release on this track
+    #[arg(long, default_value = "internal", conflicts_with = "version_code")]
+    pub from: String,
+    /// Release this version code instead of the --from track's newest
+    #[arg(long)]
+    pub version_code: Option<u64>,
+    /// Staged rollout to this fraction of users (0 < f <= 1); 1 completes a staged rollout
+    #[arg(long, value_parser = parse_fraction)]
+    pub rollout: Option<f64>,
+    /// Release status, e.g. draft (required while the app has never been published)
+    #[arg(long)]
+    pub status: Option<String>,
+    /// Submit profile from eas.json, for credentials and changesNotSentForReview
+    #[arg(long, default_value = "production")]
+    pub profile: String,
+    /// The app's directory (defaults to the current one)
+    #[arg(long)]
+    pub project: Option<PathBuf>,
+}
+
+impl PromoteArgs {
+    /// Back to argv, for the job the daemon runs.
+    pub fn to_args(&self) -> Vec<String> {
+        let mut v = vec![
+            "--platform".into(),
+            self.platform.clone(),
+            "--to".into(),
+            self.to.clone(),
+        ];
+        match self.version_code {
+            Some(n) => v.extend(["--version-code".into(), n.to_string()]),
+            None => v.extend(["--from".into(), self.from.clone()]),
+        }
+        if let Some(f) = self.rollout {
+            v.extend(["--rollout".into(), f.to_string()]);
+        }
+        if let Some(s) = &self.status {
+            v.extend(["--status".into(), s.clone()]);
+        }
+        v.extend(["--profile".into(), self.profile.clone()]);
+        if let Some(p) = &self.project {
+            v.extend(["--project".into(), p.to_string_lossy().into_owned()]);
+        }
+        v
+    }
+}
+
+fn parse_fraction(s: &str) -> Result<f64, String> {
+    match s.parse::<f64>() {
+        Ok(f) if f > 0.0 && f <= 1.0 => Ok(f),
+        _ => Err("rollout must be a fraction above 0 and at most 1, e.g. 0.1".into()),
+    }
+}
+
+pub fn promote(a: &PromoteArgs) -> Result<()> {
+    let project = a.project.clone().unwrap_or(std::env::current_dir()?);
+    let profile = crate::build::load_section(&project, "submit", &a.profile)?;
+    play_promote(a, &project, &profile["android"], PLAY_API)
+}
+
+/// Puts an already-uploaded release on a track, in one edit: a promotion (internal to
+/// production) or a rollout change (same track, new --rollout).
+fn play_promote(a: &PromoteArgs, project: &Path, p: &Value, api: &str) -> Result<()> {
+    let play = Play::connect(project, p, api)?;
+    let id = play.create_edit()?;
+    let result = (|| -> Result<()> {
+        let mut release = match a.version_code {
+            Some(n) => json!({ "versionCodes": [n.to_string()] }),
+            None => {
+                let t = play.get(&id, &format!("tracks/{}", a.from))?;
+                let newest = t["releases"]
+                    .as_array()
+                    .into_iter()
+                    .flatten()
+                    .max_by_key(|r| max_code(r))
+                    .with_context(|| format!("track {:?} has no release to promote", a.from))?;
+                // Keep the name and release notes testers saw.
+                let mut r = json!({ "versionCodes": newest["versionCodes"] });
+                for k in ["name", "releaseNotes"] {
+                    if !newest[k].is_null() {
+                        r[k] = newest[k].clone();
+                    }
+                }
+                r
+            }
+        };
+        let staged = a.rollout.is_some_and(|f| f < 1.0);
+        let status = a
+            .status
+            .clone()
+            .unwrap_or(if staged { "inProgress" } else { "completed" }.into());
+        release["status"] = json!(status);
+        if staged {
+            release["userFraction"] = json!(a.rollout);
+        }
+        println!(
+            "==> Releasing version code(s) {} to track {:?} ({status}{})",
+            release["versionCodes"],
+            a.to,
+            a.rollout
+                .filter(|_| staged)
+                .map(|f| format!(", {}% of users", f * 100.0))
+                .unwrap_or_default()
+        );
+        play.put_track(&id, &a.to, release)?;
+        play.commit(&id, p)
+    })();
+    if result.is_err() {
+        play.delete_edit(&id);
+    }
+    result?;
+    println!("\n==> Released to {}", a.to);
+    Ok(())
+}
+
+fn max_code(release: &Value) -> u64 {
+    release["versionCodes"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|c| c.as_str()?.parse().ok())
+        .max()
+        .unwrap_or(0)
 }
 
 /// Exchanges a service-account key for an OAuth access token (JWT bearer grant).
@@ -495,6 +638,27 @@ mod tests {
                     ("GET", p) if p.ends_with("/edits/e1/apks") => {
                         reply(StatusCode::OK, json!({ "kind": "apks" }))
                     }
+                    ("GET", p) if p.ends_with("/edits/e1/tracks/internal") => reply(
+                        StatusCode::OK,
+                        json!({ "track": "internal", "releases": [
+                            { "versionCodes": ["6"], "status": "completed" },
+                            { "versionCodes": ["7"], "status": "completed", "name": "1.0.0 (7)",
+                              "releaseNotes": [{ "language": "en-US", "text": "Fixes" }] },
+                        ] }),
+                    ),
+                    ("GET", p) if p.ends_with("/edits/e1/tracks/alpha") => {
+                        reply(StatusCode::OK, json!({ "track": "alpha" }))
+                    }
+                    ("PUT", p) if p.ends_with("/tracks/production") => {
+                        let v: Value = serde_json::from_slice(&body).unwrap();
+                        let r = &v["releases"][0];
+                        assert_eq!(r["versionCodes"], json!(["7"]));
+                        assert_eq!(r["name"], "1.0.0 (7)");
+                        assert_eq!(r["releaseNotes"][0]["text"], "Fixes");
+                        assert_eq!(r["status"], "inProgress");
+                        assert_eq!(r["userFraction"], 0.2);
+                        reply(StatusCode::OK, v)
+                    }
                     ("GET", p) if p.ends_with("/edits/e1/tracks") => reply(
                         StatusCode::OK,
                         json!({ "tracks": [{ "track": "internal", "releases": [{ "versionCodes": ["7"] }] }] }),
@@ -593,6 +757,83 @@ mod tests {
             "DELETE /androidpublisher/v3/applications/com.example.app/edits/e1"
         );
         assert!(!calls.iter().any(|c| c.contains(":commit")));
+    }
+
+    fn promote_args(to: &str, rollout: Option<f64>) -> PromoteArgs {
+        PromoteArgs {
+            platform: "android".into(),
+            to: to.into(),
+            from: "internal".into(),
+            version_code: None,
+            rollout,
+            status: None,
+            profile: "production".into(),
+            project: None,
+        }
+    }
+
+    #[test]
+    fn play_promote_copies_newest_release() {
+        let (base, calls, _rt) = fake_play(false);
+        let (_dir, args, profile) = fixture(&base);
+        play_promote(
+            &promote_args("production", Some(0.2)),
+            &args.project,
+            &profile,
+            &base,
+        )
+        .unwrap();
+        let edits = "/androidpublisher/v3/applications/com.example.app/edits";
+        assert_eq!(
+            *calls.lock().unwrap(),
+            vec![
+                "POST /token".to_string(),
+                format!("POST {edits}"),
+                format!("GET {edits}/e1/tracks/internal"),
+                format!("PUT {edits}/e1/tracks/production"),
+                format!("POST {edits}/e1:commit?changesNotSentForReview=true"),
+            ]
+        );
+    }
+
+    #[test]
+    fn play_promote_empty_track_deletes_edit() {
+        let (base, calls, _rt) = fake_play(false);
+        let (_dir, args, profile) = fixture(&base);
+        let mut a = promote_args("production", None);
+        a.from = "alpha".into();
+        let err = play_promote(&a, &args.project, &profile, &base)
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("no release"), "{err}");
+        assert!(calls.lock().unwrap().last().unwrap().starts_with("DELETE "));
+    }
+
+    #[test]
+    fn promote_args_round_trip() {
+        use clap::Parser;
+        #[derive(Parser)]
+        struct P {
+            #[command(flatten)]
+            a: PromoteArgs,
+        }
+        let mut a = promote_args("beta", Some(0.5));
+        a.project = Some("/x".into());
+        let argv = std::iter::once("p".to_string()).chain(a.to_args());
+        let b = P::parse_from(argv).a;
+        assert_eq!(b.to_args(), a.to_args());
+        assert!(
+            P::try_parse_from([
+                "p",
+                "--platform",
+                "android",
+                "--to",
+                "x",
+                "--rollout",
+                "1.5"
+            ])
+            .is_err()
+        );
     }
 
     #[test]

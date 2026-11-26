@@ -86,6 +86,22 @@ with a service account: create an edit, upload, set the track release, commit; a
 deletes the edit so it doesn't block the next upload. The package name comes from
 `applicationId` or `expo.android.package` in app.json.
 
+## Promote
+
+```bash
+launchbay promote --platform android --to production                  # newest internal release, to everyone
+launchbay promote --platform android --to production --rollout 0.1    # staged rollout to 10%
+launchbay promote --platform android --to production --rollout 0.5 --from production --at 09:00
+launchbay promote --platform android --to beta --version-code 42
+```
+
+Moves a release that's already on Play to another track, in one edit, as a job on the
+`android-submit` lane. It takes the newest release on `--from` (default `internal`), keeping its
+name and release notes, or `--version-code`. `--rollout` below 1 makes a staged rollout; raising
+it later (with `--from production`), up to 1, widens or completes it. While the app has never
+been published, Play only accepts `--status draft` on production. Credentials and
+`changesNotSentForReview` come from the submit profile, as for uploads.
+
 ## Live updates
 
 ```bash
