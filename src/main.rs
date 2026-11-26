@@ -1,6 +1,7 @@
 mod build;
 mod daemon;
 mod db;
+mod service;
 mod submit;
 
 use anyhow::{Context, Result, bail};
@@ -30,6 +31,18 @@ struct Cli {
 }
 
 #[derive(Subcommand)]
+enum ServiceAction {
+    /// Write and load the agent, with PATH, JAVA_HOME, ANDROID_HOME and LAUNCHBAY_* from this shell
+    Install {
+        /// Extra `launchbay daemon` arguments, e.g. -- --limit android=2
+        #[arg(last = true)]
+        daemon_args: Vec<String>,
+    },
+    /// Stop and remove the agent
+    Uninstall,
+}
+
+#[derive(Subcommand)]
 enum Cmd {
     /// Run the queue daemon in the foreground
     Daemon {
@@ -42,6 +55,11 @@ enum Cmd {
         /// Don't post a macOS notification when a job succeeds or fails
         #[arg(long)]
         no_notify: bool,
+    },
+    /// Run the daemon as a launchd agent (at login, restarted if it dies)
+    Service {
+        #[command(subcommand)]
+        action: ServiceAction,
     },
     /// Queue a command: launchbay add --lane ios -- <cmd> [args...]
     Add {
@@ -187,6 +205,10 @@ fn main() -> Result<()> {
                 !no_notify,
             ))
         }
+        Cmd::Service { action } => match action {
+            ServiceAction::Install { daemon_args } => service::install(&home(), &daemon_args),
+            ServiceAction::Uninstall => service::uninstall(),
+        },
         Cmd::Add { lane, at, cwd, cmd } => {
             let cwd = fs::canonicalize(cwd.unwrap_or(std::env::current_dir()?))?;
             let scheduled_at = at.map(|s| parse_at(&s, Local::now())).transpose()?;

@@ -34,7 +34,7 @@ function DaemonDown() {
         The launchbay daemon isn&apos;t running
       </Text>
       <Text className="text-stone-500 dark:text-stone-400">
-        Start it with `launchbay daemon`. This window reconnects on its own.
+        Run `launchbay service install` once to keep it running, or `launchbay daemon`. This window reconnects on its own.
       </Text>
     </View>
   );
