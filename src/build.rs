@@ -126,7 +126,8 @@ pub fn run(a: BuildArgs) -> Result<PathBuf> {
         .strip_prefix(&repo)
         .unwrap_or(Path::new(""))
         .to_path_buf();
-    let work = home.join("work").join(&job);
+    let slot = Workdir::claim(&home.join("work"), &repo, &a.platform)?;
+    let work = slot.path.clone();
     step(&format!(
         "Copying {} (tracked + unignored files)",
         repo.display()
@@ -716,6 +717,56 @@ fn git_root(project: &Path) -> Result<PathBuf> {
 
 /// Copies tracked and untracked-but-not-ignored files, like EAS does. Ignored files such as
 /// .env.local are left behind; put build env in eas.json instead.
+/// A build's private copy of the repo, at the same path for every build of this app and platform
+/// (`work/helm-1a2b3c4d-android-0`), so the absolute paths compilers see repeat between builds and
+/// ccache can hit; a per-job path made most native compiles miss. A lock file picks the next slot
+/// when builds of the same app and platform overlap. Deleted when the build ends; a killed build's
+/// copy is cleared by the next build in that slot, or by the daemon at startup.
+struct Workdir {
+    path: PathBuf,
+    _lock: fs::File,
+}
+
+impl Workdir {
+    fn claim(root: &Path, repo: &Path, platform: &str) -> Result<Self> {
+        use std::hash::{Hash, Hasher};
+        fs::create_dir_all(root)?;
+        let name = repo
+            .file_name()
+            .map(|n| n.to_string_lossy().into_owned())
+            .unwrap_or_else(|| "app".into());
+        // Two checkouts with the same folder name mustn't share a slot.
+        let mut h = std::collections::hash_map::DefaultHasher::new();
+        repo.hash(&mut h);
+        let id = format!("{name}-{:08x}-{platform}", h.finish() as u32);
+        for n in 0.. {
+            let path = root.join(format!("{id}-{n}"));
+            let lock = fs::File::create(root.join(format!("{id}-{n}.lock")))?;
+            match lock.try_lock() {
+                Ok(()) => {
+                    match fs::remove_dir_all(&path) {
+                        Err(e) if e.kind() != std::io::ErrorKind::NotFound => {
+                            return Err(e).with_context(|| format!("clearing {}", path.display()));
+                        }
+                        _ => {}
+                    }
+                    return Ok(Self { path, _lock: lock });
+                }
+                Err(fs::TryLockError::WouldBlock) => continue,
+                Err(fs::TryLockError::Error(e)) => return Err(e.into()),
+            }
+        }
+        unreachable!()
+    }
+}
+
+impl Drop for Workdir {
+    fn drop(&mut self) {
+        // node_modules, Pods and native build output: gigabytes.
+        let _ = fs::remove_dir_all(&self.path);
+    }
+}
+
 fn copy_tree(repo: &Path, dst: &Path) -> Result<()> {
     let out = Command::new("git")
         .args([
@@ -850,6 +901,40 @@ mod tests {
         assert_eq!(get("key.password"), "sp"); // defaults to the store password, like the env path
         assert_eq!(get("key.alias"), "upload");
         fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn workdir_is_stable_and_overlapping_builds_get_their_own_slot() {
+        let root = std::env::temp_dir().join(format!("launchbay-work-{}", std::process::id()));
+        let repo = Path::new("/x/helm");
+        let a = Workdir::claim(&root, repo, "android").unwrap();
+        fs::create_dir_all(a.path.join("node_modules")).unwrap();
+        let b = Workdir::claim(&root, repo, "android").unwrap();
+        assert_ne!(a.path, b.path, "a running build's slot is taken");
+        let first = a.path.clone();
+        assert!(
+            first
+                .file_name()
+                .unwrap()
+                .to_string_lossy()
+                .starts_with("helm-")
+        );
+        assert!(first.to_string_lossy().ends_with("-android-0"));
+        drop(a);
+        assert!(!first.exists(), "removed when the build ends");
+        // Another test's fork can hold the lock fd for an instant before its exec closes it.
+        let c = (0..100)
+            .map(|_| {
+                let c = Workdir::claim(&root, repo, "android").unwrap();
+                if c.path != first {
+                    std::thread::sleep(std::time::Duration::from_millis(10));
+                }
+                c
+            })
+            .find(|c| c.path == first);
+        assert!(c.is_some(), "the next build gets the same path");
+        drop((b, c));
+        let _ = fs::remove_dir_all(&root);
     }
 
     #[test]

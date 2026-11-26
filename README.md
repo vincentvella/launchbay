@@ -26,8 +26,10 @@ launchbay build --platform android --apk --at 02:00
 Each build job:
 
 1. Copies the git checkout (tracked and untracked-but-not-ignored files, like EAS) into
-   `~/.launchbay/work/<job>`, so iOS and Android builds of one app run side by side. Ignored files
-   such as `.env.local` are not copied; put build env in the eas.json profile.
+   `~/.launchbay/work/<app>-<hash>-<platform>-<n>`, so iOS and Android builds of one app run side by
+   side. The path is the same for every build of that app and platform (a second slot when two
+   overlap), which keeps native compiles cacheable. Ignored files such as `.env.local` are not
+   copied; put build env in the eas.json profile.
 2. Installs dependencies from the lockfile (bun, pnpm, yarn or npm, frozen).
 3. Runs `expo prebuild` unless the native folder is committed (a bare project), same rule as EAS.
 4. iOS: `xcodebuild archive` + `-exportArchive` with manual signing, or a simulator build. Every
@@ -43,11 +45,12 @@ Each build job:
    app gets its own key. Without one, `LAUNCHBAY_ANDROID_KEYSTORE`, `_KEYSTORE_PASSWORD`,
    `_KEY_ALIAS` (and optionally `_KEY_PASSWORD`) on the daemon are used; without those, the
    project's own release config, which for the Expo template is the debug key.
-5. Copies the artifact to `~/.launchbay/artifacts/<job>/`; the workdir is deleted when the job ends.
+5. Copies the artifact to `~/.launchbay/artifacts/<job>/`; the workdir is deleted when the build ends.
 
 Since every job starts from a fresh copy, Android builds use Gradle's local build cache
 (`--build-cache`) and, when `ccache` is on the daemon's PATH, ccache for the native CMake builds
-(`brew install ccache`). For Helm, that took a warm build's gradle step from 2m57s to 2m02s.
+(`brew install ccache`). For Helm, that took a warm Android build from 184s to 74s, with every
+native compile a ccache hit.
 Dependencies come from the package manager's own global cache.
 
 From an eas.json profile it reads `extends`, `env`, `distribution` (`internal` exports for release
