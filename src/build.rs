@@ -454,6 +454,9 @@ fn build_android(
     cmd.extend(task.split_whitespace().map(String::from));
     // No daemon: a cancel must stop gradle entirely, and per-job workdirs would each spawn one.
     cmd.push("--no-daemon".into());
+    // Every job builds in a fresh workdir, so without the shared build cache (~/.gradle/caches/
+    // build-cache-1) each one recompiles all ~1000 tasks; relocatable task outputs come from there.
+    cmd.push("--build-cache".into());
 
     let mut env = env.clone();
     match upload_key(project)? {
@@ -473,6 +476,20 @@ fn build_android(
              this is signed with the project's own release config (the Expo template uses the debug \
              key, which Play rejects)"
         ),
+    }
+
+    // React Native's native modules are CMake builds, which Gradle's build cache can't reuse, so
+    // they dominate a warm build. ccache can, if paths are taken relative to the workdir and the
+    // freshly copied headers' new mtimes are ignored. CMake 3.17+ reads the launcher from the env.
+    if let Some(ccache) = which("ccache") {
+        env.insert("CMAKE_C_COMPILER_LAUNCHER".into(), ccache.clone());
+        env.insert("CMAKE_CXX_COMPILER_LAUNCHER".into(), ccache);
+        env.insert("CCACHE_BASEDIR".into(), app.display().to_string());
+        env.insert("CCACHE_NOHASHDIR".into(), "1".into());
+        env.insert(
+            "CCACHE_SLOPPINESS".into(),
+            "include_file_mtime,include_file_ctime,time_macros".into(),
+        );
     }
 
     if let Some(n) = build_number {
@@ -499,6 +516,14 @@ fn build_android(
     let dest = out.join(built.file_name().unwrap());
     fs::copy(&built, &dest)?;
     Ok(dest)
+}
+
+/// The full path of `name` on PATH, if it's there.
+fn which(name: &str) -> Option<String> {
+    std::env::split_paths(&std::env::var_os("PATH")?)
+        .map(|dir| dir.join(name))
+        .find(|p| p.is_file())
+        .map(|p| p.display().to_string())
 }
 
 type UploadKey = [(&'static str, String); 4];
