@@ -135,9 +135,6 @@ bun run macos              # later runs
 It reads the token from `~/.launchbay/token` through the shell (`basalt-subprocess`), since the app's
 JS has no file access. Metro defaults to port 8081; pass `-- --port <n>` if something else holds it.
 
-`app/patches/basalt-core@0.2.9.patch` backports vincentvella/basalt#8 (VoiceOver activation of
-buttons). Delete it, and its `patchedDependencies` entry, when bumping basalt-core past 0.2.9.
-
 ## API
 
 HTTP on `127.0.0.1:7717`, authenticated with `Authorization: Bearer <token>` or `?token=<token>`

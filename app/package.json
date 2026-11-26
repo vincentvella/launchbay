@@ -3,9 +3,9 @@
   "version": "1.0.0",
   "main": "index.ts",
   "dependencies": {
-    "basalt-appkit": "^0.2.9",
-    "basalt-core": "^0.2.9",
-    "basalt-subprocess": "0.2.9",
+    "basalt-appkit": "^0.2.11",
+    "basalt-core": "^0.2.11",
+    "basalt-subprocess": "0.2.11",
     "expo": "~58.0.26",
     "expo-status-bar": "~58.0.5",
     "react": "19.3.0",
@@ -27,8 +27,5 @@
     "lint": "eslint .",
     "typecheck": "tsc --noEmit"
   },
-  "private": true,
-  "patchedDependencies": {
-    "basalt-core@0.2.9": "patches/basalt-core@0.2.9.patch"
-  }
+  "private": true
 }

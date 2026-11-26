@@ -15,7 +15,7 @@
       "automerge": false
     },
     {
-      "description": "Basalt moves in lockstep with React Native, and app/patches/basalt-core@0.2.9.patch must be dropped by hand when basalt-core moves past 0.2.9.",
+      "description": "Basalt moves in lockstep with React Native, so its packages are grouped and merged by hand.",
       "matchPackageNames": ["basalt-*"],
       "groupName": "basalt",
       "automerge": false
