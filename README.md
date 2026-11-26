@@ -45,6 +45,11 @@ Each build job:
    project's own release config, which for the Expo template is the debug key.
 5. Copies the artifact to `~/.launchbay/artifacts/<job>/`; the workdir is deleted when the job ends.
 
+Since every job starts from a fresh copy, Android builds use Gradle's local build cache
+(`--build-cache`) and, when `ccache` is on the daemon's PATH, ccache for the native CMake builds
+(`brew install ccache`). For Helm, that took a warm build's gradle step from 2m57s to 2m02s.
+Dependencies come from the package manager's own global cache.
+
 From an eas.json profile it reads `extends`, `env`, `distribution` (`internal` exports for release
 testing), `autoIncrement`, `ios.simulator`, `ios.buildConfiguration`, `ios.scheme`,
 `android.buildType` and `android.gradleCommand`. Everything else is ignored for now. Builds run
