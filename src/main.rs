@@ -97,6 +97,20 @@ enum Cmd {
         #[arg(long)]
         at: Option<String>,
     },
+    /// Move an uploaded release to another Play track, or change its staged rollout
+    Promote {
+        #[command(flatten)]
+        args: submit::PromoteArgs,
+        /// When to start; same forms as `add --at`
+        #[arg(long)]
+        at: Option<String>,
+    },
+    /// Runs a promotion; the daemon starts this for promote jobs
+    #[command(hide = true)]
+    RunPromote {
+        #[command(flatten)]
+        args: submit::PromoteArgs,
+    },
     /// Runs one platform's build; the daemon starts this for build jobs
     #[command(hide = true)]
     RunBuild {
@@ -243,6 +257,23 @@ fn main() -> Result<()> {
             println!("queued submit job {} ({})", j.id, display_cmd(&j.cmd));
             Ok(())
         }
+        Cmd::Promote { mut args, at } => {
+            let project =
+                fs::canonicalize(args.project.take().unwrap_or(std::env::current_dir()?))?;
+            args.project = Some(project.clone());
+            let mut cmd = vec![
+                std::env::current_exe()?.to_string_lossy().into_owned(),
+                "run-promote".into(),
+            ];
+            cmd.extend(args.to_args());
+            let scheduled_at = at.map(|s| parse_at(&s, Local::now())).transpose()?;
+            let lane = format!("{}-submit", args.platform);
+            let body = serde_json::json!({ "lane": lane, "cmd": cmd, "cwd": project, "scheduled_at": scheduled_at });
+            let j: Job = serde_json::from_str(&api(port, "POST", "/jobs", Some(body))?)?;
+            println!("queued promote job {} ({})", j.id, display_cmd(&j.cmd));
+            Ok(())
+        }
+        Cmd::RunPromote { args } => submit::promote(&args),
         Cmd::RunSubmit {
             path,
             profile,
@@ -479,6 +510,18 @@ pub(crate) fn display_cmd(cmd: &[String]) -> String {
             .map(|f| f.to_string_lossy().into_owned())
             .unwrap_or_default();
         return format!("submit {file} ({})", arg("--profile"));
+    }
+    if cmd.get(1).map(String::as_str) == Some("run-promote") {
+        let rollout = match arg("--rollout") {
+            r if r.is_empty() => String::new(),
+            r => format!(" at {r}"),
+        };
+        return format!(
+            "promote {} to {}{rollout} ({})",
+            arg("--platform"),
+            arg("--to"),
+            arg("--profile")
+        );
     }
     if cmd.get(1).map(String::as_str) == Some("run-build") {
         let flags: String = cmd
