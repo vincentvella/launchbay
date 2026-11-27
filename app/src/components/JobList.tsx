@@ -3,6 +3,7 @@ import { Pressable, ScrollView, Text, View } from 'react-native';
 import type { Job } from '../api';
 import { describeJob, describeWhen, projectName } from '../format';
 import { STATUS_TEXT } from '../status';
+import { ProjectIcon } from './ProjectIcon';
 import { StatusDot } from './StatusDot';
 
 interface RowProps {
@@ -10,9 +11,10 @@ interface RowProps {
   now: number;
   onSelect: (id: number) => void;
   selected: boolean;
+  token: string | null;
 }
 
-function JobRow({ job, now, onSelect, selected }: RowProps) {
+function JobRow({ job, now, onSelect, selected, token }: RowProps) {
   return (
     <Pressable
       accessibilityLabel={`job ${job.id}`}
@@ -23,6 +25,7 @@ function JobRow({ job, now, onSelect, selected }: RowProps) {
       onAccessibilityTap={() => onSelect(job.id)}
       onPress={() => onSelect(job.id)}
     >
+      {token && <ProjectIcon key={job.cwd} project={job.cwd} token={token} />}
       <StatusDot status={job.status} />
       <View className="flex-1 gap-0.5">
         <Text className="text-[13px] font-medium text-stone-900 dark:text-stone-100" numberOfLines={1}>
@@ -42,9 +45,10 @@ interface Props {
   now: number;
   onSelect: (id: number) => void;
   selectedId: number | null;
+  token: string | null;
 }
 
-export function JobList({ jobs, now, onSelect, selectedId }: Props) {
+export function JobList({ jobs, now, onSelect, selectedId, token }: Props) {
   if (!jobs.length) {
     return (
       <View className="items-center p-6">
@@ -55,7 +59,7 @@ export function JobList({ jobs, now, onSelect, selectedId }: Props) {
   return (
     <ScrollView>
       {jobs.map((job) => (
-        <JobRow job={job} key={job.id} now={now} onSelect={onSelect} selected={job.id === selectedId} />
+        <JobRow job={job} key={job.id} now={now} onSelect={onSelect} selected={job.id === selectedId} token={token} />
       ))}
     </ScrollView>
   );

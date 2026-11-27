@@ -5,6 +5,8 @@ import { Switch, Text, TextInput, View } from 'react-native';
 import { queueBuild } from '../api';
 import type { Job, NewBuild } from '../api';
 import { Button } from './Button';
+import { ProjectIcon } from './ProjectIcon';
+import { INPUT, PLACEHOLDER } from './styles';
 
 const PLATFORMS: { label: string; value: NewBuild['platform'] }[] = [
   { label: 'iOS', value: 'ios' },
@@ -12,9 +14,6 @@ const PLATFORMS: { label: string; value: NewBuild['platform'] }[] = [
   { label: 'Both', value: 'all' },
 ];
 
-const INPUT =
-  'rounded-md border border-stone-300 px-2 py-1 text-[13px] text-stone-900 dark:border-stone-700 dark:text-stone-100';
-const PLACEHOLDER = 'accent-stone-400 dark:accent-stone-500';
 
 interface ToggleProps {
   label: string;
@@ -75,6 +74,7 @@ export function NewBuildForm({ onQueued, token }: Props) {
   return (
     <View className="gap-2.5 border-b border-stone-200 bg-white p-3.5 dark:border-stone-800 dark:bg-stone-900">
       <View className="flex-row items-center gap-2">
+        {!!build.project && <ProjectIcon key={build.project} project={build.project} token={token} />}
         <TextInput
           accessibilityLabel="Project folder"
           className={`flex-1 font-mono ${INPUT}`}

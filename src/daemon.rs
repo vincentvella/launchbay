@@ -1,20 +1,22 @@
-use crate::db::{Db, Job};
+use crate::db::{Db, Job, Listing};
+use crate::listing;
 use anyhow::{Context, Result};
 use axum::{
     Json, Router,
+    body::Bytes,
     extract::{
-        Path, Query, Request, State,
+        DefaultBodyLimit, Path, Query, Request, State,
         ws::{Message, WebSocket, WebSocketUpgrade},
     },
-    http::StatusCode,
+    http::{StatusCode, header},
     middleware::{self, Next},
-    response::Response,
+    response::{IntoResponse, Response},
     routing::{get, post},
 };
 use serde::Deserialize;
 use serde_json::{Value, json};
 use std::{
-    collections::HashMap,
+    collections::{BTreeMap, HashMap},
     os::unix::process::ExitStatusExt,
     path::{Path as FsPath, PathBuf},
     process::Stdio,
@@ -100,6 +102,16 @@ pub async fn run(
         .route("/jobs/{id}/log", get(log))
         .route("/jobs/{id}/log/ws", get(log_ws))
         .route("/events", get(events_ws))
+        .route("/listings", get(listings).post(save_listing))
+        .route("/listings/pull", post(pull_listing))
+        .route("/listings/push", post(push_listing))
+        .route(
+            "/blobs",
+            post(upload_blob).layer(DefaultBodyLimit::max(16 << 20)),
+        )
+        .route("/blobs/import", post(import_blob))
+        .route("/blobs/{hash}", get(blob))
+        .route("/icon", get(icon))
         .layer(middleware::from_fn_with_state(d.clone(), auth))
         .with_state(d.clone());
     eprintln!(
@@ -496,6 +508,226 @@ async fn submits(State(d): State<S>, Json(s): Json<NewSubmit>) -> ApiResult<Json
         &project,
         at,
     )?))
+}
+
+fn canonical(project: &str) -> ApiResult<String> {
+    std::fs::canonicalize(project)
+        .map(|p| p.to_string_lossy().into_owned())
+        .map_err(|e| bad(format!("project {project:?}: {e}")))
+}
+
+#[derive(Deserialize)]
+struct AppQuery {
+    project: String,
+    platform: String,
+}
+
+/// An app's listing snapshots on one platform, newest first.
+async fn listings(State(d): State<S>, Query(q): Query<AppQuery>) -> ApiResult<Json<Vec<Listing>>> {
+    let project = canonical(&q.project)?;
+    Ok(Json(
+        d.db.lock()
+            .unwrap()
+            .listings(&project, &q.platform, 500)
+            .map_err(ise)?,
+    ))
+}
+
+#[derive(Deserialize)]
+struct NewListing {
+    project: String,
+    platform: String,
+    locale: String,
+    fields: BTreeMap<String, String>,
+    #[serde(default)]
+    images: BTreeMap<String, String>,
+}
+
+/// Saves an edit as a new snapshot. Only the platform's own fields and images, and only images
+/// already in the blob store, so a push can't be handed something the store would choke on.
+async fn save_listing(State(d): State<S>, Json(l): Json<NewListing>) -> ApiResult<Json<Listing>> {
+    let (fields, images) = listing::schema(&l.platform).ok_or_else(|| {
+        bad(format!(
+            "platform must be ios or android, not {:?}",
+            l.platform
+        ))
+    })?;
+    let locale_ok = !l.locale.is_empty()
+        && l.locale.len() <= 16
+        && l.locale
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || c == '-');
+    if !locale_ok {
+        return Err(bad(format!("{:?} is not a locale", l.locale)));
+    }
+    if let Some(k) = l.fields.keys().find(|k| !fields.contains(&k.as_str())) {
+        return Err(bad(format!("{} listings have no field {k:?}", l.platform)));
+    }
+    for (kind, hash) in &l.images {
+        // iOS keeps the pulled icon for display; it is never pushed.
+        let shown = l.platform == "ios" && kind == "icon";
+        if !shown && !images.contains(&kind.as_str()) {
+            return Err(bad(format!(
+                "{} listings have no image {kind:?}",
+                l.platform
+            )));
+        }
+        if listing::blob_path(&d.home, hash).is_none() {
+            return Err(bad(format!("no uploaded image {hash}")));
+        }
+    }
+    let project = canonical(&l.project)?;
+    Ok(Json(
+        d.db.lock()
+            .unwrap()
+            .insert_listing(
+                &project,
+                &l.platform,
+                &l.locale,
+                "edited",
+                &l.fields,
+                &l.images,
+                None,
+                now(),
+            )
+            .map_err(ise)?,
+    ))
+}
+
+#[derive(Deserialize)]
+struct ListingJob {
+    project: String,
+    platform: String,
+    profile: Option<String>,
+    /// Edited snapshots to push.
+    #[serde(default)]
+    ids: Vec<i64>,
+    at: Option<String>,
+}
+
+async fn pull_listing(State(d): State<S>, Json(j): Json<ListingJob>) -> ApiResult<Json<Job>> {
+    listing_job(&d, j, false)
+}
+
+async fn push_listing(State(d): State<S>, Json(j): Json<ListingJob>) -> ApiResult<Json<Job>> {
+    listing_job(&d, j, true)
+}
+
+/// Queues a pull or push on the platform's submit lane, so it never races an upload.
+fn listing_job(d: &S, j: ListingJob, push: bool) -> ApiResult<Json<Job>> {
+    if listing::schema(&j.platform).is_none() {
+        return Err(bad(format!(
+            "platform must be ios or android, not {:?}",
+            j.platform
+        )));
+    }
+    let project = canonical(&j.project)?;
+    let profile = j.profile.unwrap_or_else(|| "production".into());
+    crate::build::load_section(FsPath::new(&project), "submit", &profile)
+        .map_err(|e| bad(format!("{e:#}")))?;
+    if push {
+        if j.ids.is_empty() {
+            return Err(bad("nothing to push: give the edited snapshots' ids"));
+        }
+        let db = d.db.lock().unwrap();
+        for &id in &j.ids {
+            let l = db.listing(id).map_err(ise)?;
+            let fits = l.is_some_and(|l| {
+                l.project == project && l.platform == j.platform && l.source == "edited"
+            });
+            if !fits {
+                return Err(bad(format!(
+                    "snapshot {id} is not an edit of this app's {} listing",
+                    j.platform
+                )));
+            }
+        }
+    }
+    let mut cmd = vec![
+        exe()?,
+        "run-listing".into(),
+        "--action".into(),
+        if push { "push" } else { "pull" }.into(),
+        "--platform".into(),
+        j.platform.clone(),
+        "--profile".into(),
+        profile,
+        "--project".into(),
+        project.clone(),
+    ];
+    if push {
+        let ids: Vec<String> = j.ids.iter().map(i64::to_string).collect();
+        cmd.extend(["--ids".into(), ids.join(",")]);
+    }
+    let at = parse_at(j.at.as_deref())?;
+    Ok(Json(insert_job(
+        d,
+        &format!("{}-submit", j.platform),
+        &cmd,
+        &project,
+        at,
+    )?))
+}
+
+#[derive(Deserialize)]
+struct Import {
+    path: String,
+}
+
+/// Stores an image file the user picked; the app's JS can't read files, so the daemon does.
+async fn import_blob(State(d): State<S>, Json(i): Json<Import>) -> ApiResult<Json<Value>> {
+    let bytes = tokio::fs::read(&i.path)
+        .await
+        .map_err(|e| bad(format!("{}: {e}", i.path)))?;
+    upload_blob(State(d), bytes.into()).await
+}
+
+/// Stores an image for a listing edit and returns its hash.
+async fn upload_blob(State(d): State<S>, body: Bytes) -> ApiResult<Json<Value>> {
+    if listing::image_type(&body) == "application/octet-stream" {
+        return Err(bad("not a PNG or JPEG image"));
+    }
+    let hash = listing::put_blob(&d.home, &body).map_err(ise)?;
+    Ok(Json(json!({ "hash": hash })))
+}
+
+fn image(bytes: Vec<u8>, cache: &'static str) -> Response {
+    let kind = listing::image_type(&bytes);
+    (
+        [(header::CONTENT_TYPE, kind), (header::CACHE_CONTROL, cache)],
+        bytes,
+    )
+        .into_response()
+}
+
+async fn blob(State(d): State<S>, Path(hash): Path<String>) -> ApiResult<Response> {
+    let path = listing::blob_path(&d.home, &hash)
+        .ok_or((StatusCode::NOT_FOUND, format!("no image {hash}")))?;
+    let bytes = tokio::fs::read(path).await.map_err(ise)?;
+    // Named by content, so it never changes.
+    Ok(image(bytes, "max-age=31536000, immutable"))
+}
+
+#[derive(Deserialize)]
+struct IconQuery {
+    project: String,
+}
+
+/// The app's icon from its app.json, for showing beside its jobs.
+async fn icon(Query(q): Query<IconQuery>) -> ApiResult<Response> {
+    let project = PathBuf::from(canonical(&q.project)?);
+    let missing = || (StatusCode::NOT_FOUND, "no icon in app.json".to_string());
+    let rel = crate::submit::app_json(&project, "/expo/icon").ok_or_else(missing)?;
+    let path = std::fs::canonicalize(project.join(rel)).map_err(|_| missing())?;
+    // Only files inside the project, and only images.
+    if !path.starts_with(&project) {
+        return Err(bad("the icon is outside the project"));
+    }
+    let bytes = tokio::fs::read(&path).await.map_err(|_| missing())?;
+    if listing::image_type(&bytes) == "application/octet-stream" {
+        return Err(bad("the icon is not a PNG or JPEG"));
+    }
+    Ok(image(bytes, "no-cache"))
 }
 
 fn find(d: &S, id: i64) -> ApiResult<Job> {

@@ -1,7 +1,8 @@
 import { addExitListener, addOutputListener, spawn } from 'basalt-subprocess';
 
-export const PORT = 7717;
-const BASE = `http://127.0.0.1:${PORT}`;
+/** Set by readToken from LAUNCHBAY_PORT, like the CLI; 7717 by default. */
+let port = 7717;
+const base = (): string => `http://127.0.0.1:${port}`;
 
 export type JobStatus = 'canceled' | 'failed' | 'queued' | 'running' | 'succeeded';
 
@@ -40,7 +41,7 @@ export class ApiError extends Error {}
 
 /** The daemon's response body when a request fails is a plain-text explanation. */
 async function request<T>(token: string, method: 'GET' | 'POST', path: string, body?: unknown): Promise<T> {
-  const res = await fetch(`${BASE}${path}`, {
+  const res = await fetch(`${base()}${path}`, {
     body: body === undefined ? undefined : JSON.stringify(body),
     headers: { Authorization: `Bearer ${token}`, 'Content-Type': 'application/json' },
     method,
@@ -60,6 +61,55 @@ export function queueSubmit(token: string, job: number): Promise<Job> {
   return request(token, 'POST', '/submits', { job });
 }
 
+export type Platform = 'android' | 'ios';
+
+/** Mirrors the daemon's `Listing` (src/db.rs): one locale's store listing at one moment. */
+export interface Listing {
+  created_at: number;
+  fields: Record<string, string>;
+  id: number;
+  /** Image type to the sha256 of a file in the daemon's blob store. */
+  images: Record<string, string>;
+  job_id: number | null;
+  locale: string;
+  platform: Platform;
+  project: string;
+  source: 'edited' | 'pulled' | 'pushed';
+}
+
+export function listListings(token: string, project: string, platform: Platform): Promise<Listing[]> {
+  return request(token, 'GET', `/listings?project=${encodeURIComponent(project)}&platform=${platform}`);
+}
+
+export function saveListing(
+  token: string,
+  edit: Pick<Listing, 'fields' | 'images' | 'locale' | 'platform' | 'project'>,
+): Promise<Listing> {
+  return request(token, 'POST', '/listings', edit);
+}
+
+export function queueListing(
+  token: string,
+  action: 'pull' | 'push',
+  job: { ids?: number[]; platform: Platform; project: string },
+): Promise<Job> {
+  return request(token, 'POST', `/listings/${action}`, job);
+}
+
+export async function importImage(token: string, path: string): Promise<string> {
+  const { hash } = await request<{ hash: string }>(token, 'POST', '/blobs/import', { path });
+  return hash;
+}
+
+/** Image URLs carry the token in the query: an <Image> can't send headers. */
+export function blobUrl(token: string, hash: string): string {
+  return `${base()}/blobs/${hash}?token=${token}`;
+}
+
+export function iconUrl(token: string, project: string): string {
+  return `${base()}/icon?project=${encodeURIComponent(project)}&token=${token}`;
+}
+
 export function cancelJob(token: string, id: number): Promise<Job> {
   return request(token, 'POST', `/jobs/${id}/cancel`);
 }
@@ -70,7 +120,7 @@ export function retryJob(token: string, id: number): Promise<Job> {
 
 /** WebSocket URL; the token goes in the query because RN's WebSocket can't be relied on for headers. */
 export function socketUrl(token: string, path: string): string {
-  return `ws://127.0.0.1:${PORT}${path}?token=${token}`;
+  return `ws://127.0.0.1:${port}${path}?token=${token}`;
 }
 
 /**
@@ -89,11 +139,13 @@ export function readToken(): Promise<string> {
       }
       outputSub.remove();
       exitSub.remove();
-      const token = output.get(pid)?.trim() ?? '';
+      // First line is the port, the rest the token.
+      const [portLine = '', token = ''] = (output.get(pid) ?? '').trim().split('\n');
+      port = Number(portLine) || port;
       if (exits.get(pid) === 0 && token) {
         resolve(token);
       } else {
-        reject(new ApiError('no token at ~/.launchbay/token; has `launchbay daemon` run yet?'));
+        reject(new ApiError('no launchbay token yet; has `launchbay daemon` run?'));
       }
     }
 
@@ -106,7 +158,8 @@ export function readToken(): Promise<string> {
       exits.set(e.pid, e.code);
       settle();
     });
-    spawn({ command: 'cat "$HOME/.launchbay/token"' }).then(
+    // The same LAUNCHBAY_PORT / LAUNCHBAY_HOME the CLI reads, so the app can follow a second daemon.
+    spawn({ command: 'echo "${LAUNCHBAY_PORT:-7717}"; cat "${LAUNCHBAY_HOME:-$HOME/.launchbay}/token"' }).then(
       (started) => {
         pid = started;
         settle();
