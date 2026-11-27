@@ -15,6 +15,7 @@ libc = "0.2"
 rusqlite = { version = "0.43", features = ["bundled"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
+sha2 = "0.11"
 tungstenite = "0.29"
 tokio = { version = "1", features = ["rt-multi-thread", "macros", "net", "process", "time", "sync", "fs", "io-util"] }
 ureq = { version = "3", features = ["json"] }

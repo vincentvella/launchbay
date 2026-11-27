@@ -8,6 +8,7 @@ import { STATUS_TEXT } from '../status';
 import { useLog } from '../useLog';
 import { Button } from './Button';
 import { LogView } from './LogView';
+import { ProjectIcon } from './ProjectIcon';
 import { StatusDot } from './StatusDot';
 
 interface Props {
@@ -42,6 +43,7 @@ export function JobDetail({ job, now, onSelect, token }: Props) {
   return (
     <View className="flex-1 gap-1.5 p-4">
       <View className="flex-row items-center gap-2.5">
+        <ProjectIcon key={job.cwd} project={job.cwd} size={36} token={token} />
         <StatusDot status={job.status} />
         <Text className="text-base font-semibold text-stone-900 dark:text-stone-100">
           #{job.id} {describeJob(job)}

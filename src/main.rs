@@ -1,6 +1,7 @@
 mod build;
 mod daemon;
 mod db;
+mod listing;
 mod service;
 mod submit;
 
@@ -128,6 +129,21 @@ enum Cmd {
     RunPromote {
         #[command(flatten)]
         args: submit::PromoteArgs,
+    },
+    /// Pulls or pushes a store listing; the daemon starts this for listing jobs
+    #[command(hide = true)]
+    RunListing {
+        #[arg(long, value_parser = ["pull", "push"])]
+        action: String,
+        #[arg(long, value_parser = ["android", "ios"])]
+        platform: String,
+        #[arg(long)]
+        profile: String,
+        #[arg(long)]
+        project: PathBuf,
+        /// Edited snapshots to push
+        #[arg(long, value_delimiter = ',')]
+        ids: Vec<i64>,
     },
     /// Runs one platform's build; the daemon starts this for build jobs
     #[command(hide = true)]
@@ -296,6 +312,19 @@ fn main() -> Result<()> {
             Ok(())
         }
         Cmd::RunPromote { args } => submit::promote(&args),
+        Cmd::RunListing {
+            action,
+            platform,
+            profile,
+            project,
+            ids,
+        } => listing::run(listing::ListingArgs {
+            push: action == "push",
+            platform,
+            profile,
+            project,
+            ids,
+        }),
         Cmd::RunSubmit {
             path,
             profile,
@@ -532,6 +561,14 @@ pub(crate) fn display_cmd(cmd: &[String]) -> String {
             .map(|f| f.to_string_lossy().into_owned())
             .unwrap_or_default();
         return format!("submit {file} ({})", arg("--profile"));
+    }
+    if cmd.get(1).map(String::as_str) == Some("run-listing") {
+        return format!(
+            "{} {} listing ({})",
+            arg("--action"),
+            arg("--platform"),
+            arg("--profile")
+        );
     }
     if cmd.get(1).map(String::as_str) == Some("run-promote") {
         let rollout = match arg("--rollout") {

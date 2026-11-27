@@ -20,6 +20,9 @@ export function describeJob(job: Job): string {
     const rollout = argAfter(cmd, '--rollout');
     return `promote ${argAfter(cmd, '--platform')} to ${argAfter(cmd, '--to')}${rollout ? ` at ${rollout}` : ''} (${argAfter(cmd, '--profile')})`;
   }
+  if (cmd[1] === 'run-listing') {
+    return `${argAfter(cmd, '--action')} ${argAfter(cmd, '--platform')} listing (${argAfter(cmd, '--profile')})`;
+  }
   if (cmd[1] === 'run-submit') {
     return `submit ${basename(argAfter(cmd, '--path'))} (${argAfter(cmd, '--profile')})`;
   }

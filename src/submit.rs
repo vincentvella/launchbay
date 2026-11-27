@@ -95,18 +95,18 @@ fn asc_credentials(p: &Value) -> Result<(String, String)> {
     ))
 }
 
-const ASC_API: &str = "https://api.appstoreconnect.apple.com";
+pub(crate) const ASC_API: &str = "https://api.appstoreconnect.apple.com";
 
 /// An App Store Connect API client for one app.
-struct Asc {
-    http: ureq::Agent,
-    auth: String,
-    api: String,
-    app: String,
+pub(crate) struct Asc {
+    pub(crate) http: ureq::Agent,
+    pub(crate) auth: String,
+    pub(crate) api: String,
+    pub(crate) app: String,
 }
 
 impl Asc {
-    fn connect(project: &Path, p: &Value, api: &str) -> Result<Self> {
+    pub(crate) fn connect(project: &Path, p: &Value, api: &str) -> Result<Self> {
         let (key_id, issuer) = asc_credentials(p)?;
         let key_path = match setting("LAUNCHBAY_ASC_KEY_PATH", &p["ascApiKeyPath"]) {
             Some(k) => project.join(k),
@@ -150,7 +150,7 @@ impl Asc {
         Ok(asc)
     }
 
-    fn get(&self, path: &str, what: &str) -> Result<Value> {
+    pub(crate) fn get(&self, path: &str, what: &str) -> Result<Value> {
         read(
             self.http
                 .get(&format!("{}{path}", self.api))
@@ -160,7 +160,7 @@ impl Asc {
         )
     }
 
-    fn post(&self, path: &str, body: Value, what: &str) -> Result<Value> {
+    pub(crate) fn post(&self, path: &str, body: Value, what: &str) -> Result<Value> {
         write_hint(read(
             self.http
                 .post(&format!("{}{path}", self.api))
@@ -170,7 +170,7 @@ impl Asc {
         ))
     }
 
-    fn patch(&self, path: &str, body: Value, what: &str) -> Result<Value> {
+    pub(crate) fn patch(&self, path: &str, body: Value, what: &str) -> Result<Value> {
         write_hint(read(
             self.http
                 .patch(&format!("{}{path}", self.api))
@@ -212,7 +212,7 @@ fn asc_latest(project: &Path, p: &Value, api: &str) -> Result<u64> {
 }
 
 /// Version states in which a build can still be attached and the version submitted.
-const EDITABLE: [&str; 5] = [
+pub(crate) const EDITABLE: [&str; 5] = [
     "PREPARE_FOR_SUBMISSION",
     "DEVELOPER_REJECTED",
     "REJECTED",
@@ -394,18 +394,18 @@ fn play_latest(project: &Path, p: &Value, api: &str) -> Result<u64> {
     result
 }
 
-const PLAY_API: &str = "https://androidpublisher.googleapis.com";
+pub(crate) const PLAY_API: &str = "https://androidpublisher.googleapis.com";
 
 /// An authenticated Play Edits API client for one app.
-struct Play {
-    http: ureq::Agent,
-    auth: String,
-    package: String,
-    edits: String,
+pub(crate) struct Play {
+    pub(crate) http: ureq::Agent,
+    pub(crate) auth: String,
+    pub(crate) package: String,
+    pub(crate) edits: String,
 }
 
 impl Play {
-    fn connect(project: &Path, p: &Value, api: &str) -> Result<Self> {
+    pub(crate) fn connect(project: &Path, p: &Value, api: &str) -> Result<Self> {
         let sa_path = setting(
             "LAUNCHBAY_PLAY_SERVICE_ACCOUNT",
             &p["serviceAccountKeyPath"],
@@ -436,7 +436,7 @@ impl Play {
         })
     }
 
-    fn create_edit(&self) -> Result<String> {
+    pub(crate) fn create_edit(&self) -> Result<String> {
         let edit = read(
             self.http
                 .post(&self.edits)
@@ -450,7 +450,7 @@ impl Play {
             .to_string())
     }
 
-    fn get(&self, id: &str, what: &str) -> Result<Value> {
+    pub(crate) fn get(&self, id: &str, what: &str) -> Result<Value> {
         read(
             self.http
                 .get(&format!("{}/{id}/{what}", self.edits))
@@ -460,7 +460,7 @@ impl Play {
         )
     }
 
-    fn put_track(&self, id: &str, track: &str, release: Value) -> Result<()> {
+    pub(crate) fn put_track(&self, id: &str, track: &str, release: Value) -> Result<()> {
         let body = json!({ "track": track, "releases": [release] });
         read(
             self.http
@@ -472,7 +472,7 @@ impl Play {
         Ok(())
     }
 
-    fn commit(&self, id: &str, p: &Value) -> Result<()> {
+    pub(crate) fn commit(&self, id: &str, p: &Value) -> Result<()> {
         let mut url = format!("{}/{id}:commit", self.edits);
         if let Some(b) = p["changesNotSentForReview"].as_bool() {
             url.push_str(&format!("?changesNotSentForReview={b}"));
@@ -488,7 +488,7 @@ impl Play {
     }
 
     /// Drops a draft edit, so it doesn't block the next upload.
-    fn delete_edit(&self, id: &str) {
+    pub(crate) fn delete_edit(&self, id: &str) {
         let _ = self
             .http
             .delete(&format!("{}/{id}", self.edits))
@@ -497,7 +497,7 @@ impl Play {
     }
 }
 
-fn agent() -> ureq::Agent {
+pub(crate) fn agent() -> ureq::Agent {
     ureq::Agent::config_builder()
         .http_status_as_error(false)
         .build()
@@ -743,7 +743,10 @@ fn google_token(http: &ureq::Agent, sa: &Value) -> Result<String> {
         .to_string())
 }
 
-fn read(res: Result<ureq::http::Response<ureq::Body>, ureq::Error>, what: &str) -> Result<Value> {
+pub(crate) fn read(
+    res: Result<ureq::http::Response<ureq::Body>, ureq::Error>,
+    what: &str,
+) -> Result<Value> {
     let mut res = res.with_context(|| format!("{what}: request failed"))?;
     let status = res.status();
     let text = res.body_mut().read_to_string()?;
@@ -758,14 +761,14 @@ fn read(res: Result<ureq::http::Response<ureq::Body>, ureq::Error>, what: &str) 
 }
 
 // shortcut: reads a static app.json only; app.config.js users set applicationId / ascAppId.
-fn app_json(project: &Path, pointer: &str) -> Option<String> {
+pub(crate) fn app_json(project: &Path, pointer: &str) -> Option<String> {
     let text = fs::read_to_string(project.join("app.json")).ok()?;
     let json: Value = serde_json::from_str(&text).ok()?;
     json.pointer(pointer)?.as_str().map(String::from)
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use axum::{Router, body::Bytes, extract::Request, http::StatusCode};
     use std::sync::{Arc, Mutex};
@@ -935,7 +938,7 @@ mod tests {
     }
 
     /// A fresh RSA key per test run, so no private key (however throwaway) lives in the repo.
-    fn test_key() -> &'static str {
+    pub(crate) fn test_key() -> &'static str {
         static KEY: std::sync::OnceLock<String> = std::sync::OnceLock::new();
         KEY.get_or_init(|| {
             let out = Command::new("openssl")
@@ -953,7 +956,7 @@ mod tests {
         })
     }
 
-    fn fixture(base: &str) -> (tempdir::Dir, SubmitArgs, Value) {
+    pub(crate) fn fixture(base: &str) -> (tempdir::Dir, SubmitArgs, Value) {
         let dir = tempdir::Dir::new();
         let sa = json!({
             "client_email": "ci@example.iam.gserviceaccount.com",
@@ -1099,7 +1102,7 @@ mod tests {
         );
     }
 
-    fn asc_fixture() -> (tempdir::Dir, Value) {
+    pub(crate) fn asc_fixture() -> (tempdir::Dir, Value) {
         let dir = tempdir::Dir::new();
         let out = Command::new("openssl")
             .args([
@@ -1155,7 +1158,7 @@ mod tests {
     }
 
     /// Minimal self-deleting temp dir, to avoid a dev-dependency for two tests.
-    mod tempdir {
+    pub(crate) mod tempdir {
         pub struct Dir(pub std::path::PathBuf);
         impl Dir {
             pub fn new() -> Self {

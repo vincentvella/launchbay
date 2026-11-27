@@ -8,6 +8,7 @@ import type { Job } from './src/api';
 import { Button } from './src/components/Button';
 import { JobDetail } from './src/components/JobDetail';
 import { JobList } from './src/components/JobList';
+import { ListingsView } from './src/components/ListingsView';
 import { NewBuildForm } from './src/components/NewBuildForm';
 import type { Connection } from './src/useDaemon';
 import { useDaemon } from './src/useDaemon';
@@ -45,6 +46,7 @@ export default function App() {
   const now = useNow();
   const [selectedId, setSelectedId] = useState<number | null>(null);
   const [showForm, setShowForm] = useState(false);
+  const [view, setView] = useState<'jobs' | 'listings'>('jobs');
 
   useEffect(() => {
     windowControl.setMinimumSize(900, 560);
@@ -66,6 +68,10 @@ export default function App() {
         <Text className={connection === 'live' ? 'text-green-700 dark:text-green-400' : 'text-stone-500'}>
           ● {CONNECTION_LABEL[connection]}
         </Text>
+        <View className="ml-6 flex-row gap-1">
+          <Button label="Jobs" onPress={() => setView('jobs')} primary={view === 'jobs'} />
+          <Button label="Store listings" onPress={() => setView('listings')} primary={view === 'listings'} />
+        </View>
         <View className="ml-auto">
           <Button
             disabled={connection !== 'live'}
@@ -78,10 +84,12 @@ export default function App() {
       {showForm && token && <NewBuildForm onQueued={onQueued} token={token} />}
       {connection === 'down' && !jobs.length ? (
         <DaemonDown />
+      ) : view === 'listings' && token ? (
+        <ListingsView jobs={jobs} token={token} />
       ) : (
         <View className="flex-1 flex-row">
           <View className="w-[380px] border-r border-stone-200 bg-white dark:border-stone-800 dark:bg-stone-900">
-            <JobList jobs={jobs} now={now} onSelect={setSelectedId} selectedId={selected?.id ?? null} />
+            <JobList jobs={jobs} now={now} onSelect={setSelectedId} selectedId={selected?.id ?? null} token={token} />
           </View>
           {selected && token && <JobDetail job={selected} now={now} onSelect={setSelectedId} token={token} />}
         </View>

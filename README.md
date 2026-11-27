@@ -115,6 +115,28 @@ compliance) has to be filled in App Store Connect first; if anything is missing,
 Apple's message. The version is released the way it's set in App Store Connect (automatically by
 default).
 
+## Store listings
+
+The desktop app's **Store listings** view edits the text and images on an app's App Store and
+Google Play pages, per locale, with every version kept:
+
+- **Pull from store** saves what the store has now as one snapshot per locale.
+- Edit a locale and **Save edit**; changed fields show what the store has. Adding a locale starts
+  from a copy of the one on screen. **History** loads any earlier version back into the editor.
+- **Push** sends each locale's newest edit, then pulls again, so the history records what landed.
+
+Pulls and pushes are jobs on the platform's submit lane, with the submit profile's credentials
+(`production` by default). On iOS a push writes only the fields that changed, to the app info and
+App Store version being prepared (else the live ones); Apple refuses fields locked in the current
+state, such as the description of a version that's already out, and the job fails with its message.
+Missing locales are created. The App Store icon comes from the build, so it's shown, not pushed. On
+Google Play a push is one edit: the listing text, then the icon and feature graphic that changed,
+then a commit; a failed step deletes the edit. Play release notes and screenshots aren't covered
+yet.
+
+Images are stored once each, named by their sha256, in `~/.launchbay/blobs`; snapshots refer to
+them by hash.
+
 ## Live updates
 
 ```bash
@@ -126,7 +148,8 @@ launchbay logs -f 12     # stream a job's log until it ends; exit code 0 only if
 
 `app/` is a macOS app on [Basalt](https://basaltjs.dev) (React Native on the desktop), styled with
 Tailwind through Uniwind. It shows the queue live, streams the selected job's log, and can queue
-builds (with a folder picker), cancel, retry and submit.
+builds (with a folder picker), cancel, retry and submit, and edit store listings. Each app shows
+with its icon, from `expo.icon` in its app.json.
 
 ```bash
 cargo install --path .        # launchbay on PATH, at a path that survives `cargo clean`
@@ -153,7 +176,8 @@ bun run macos              # later runs
 ```
 
 It reads the token from `~/.launchbay/token` through the shell (`basalt-subprocess`), since the app's
-JS has no file access. Metro defaults to port 8081; pass `-- --port <n>` if something else holds it.
+JS has no file access. Like the CLI, it follows `LAUNCHBAY_HOME` and `LAUNCHBAY_PORT`, so a dev
+build can talk to a second daemon. Metro defaults to port 8081; pass `-- --port <n>` if something else holds it.
 
 ## API
 
@@ -168,11 +192,18 @@ HTTP on `127.0.0.1:7717`, authenticated with `Authorization: Bearer <token>` or 
 | `POST /jobs/{id}/cancel` / `retry` | cancel, or queue a copy |
 | `GET /jobs/{id}/log` | the log so far, as text |
 | `WS /events` | `{type: "snapshot", jobs}` on connect, then `{type: "job", job}` on every change (a new snapshot if the client falls behind) |
+| `GET /listings?project=P&platform=ios\|android` | an app's listing snapshots, newest first |
+| `POST /listings` | `{project, platform, locale, fields, images}` saves an edit |
+| `POST /listings/pull` / `push` | `{project, platform, profile?, ids?, at?}` queues a pull, or a push of the edits `ids` |
+| `POST /blobs` / `POST /blobs/import` | a PNG or JPEG as the body, or `{path}` of one; returns `{hash}` |
+| `GET /blobs/{hash}` | a stored image |
+| `GET /icon?project=P` | the app's icon from its app.json |
 | `WS /jobs/{id}/log/ws` | `{type: "log", id, data}` from the start of the log, live while it runs, then `{type: "end", job}` and close |
 
 ## State
 
 State lives in `~/.launchbay` (`LAUNCHBAY_HOME` overrides): `launchbay.db` (SQLite), `logs/<id>.log`,
+`blobs/<sha256>` (listing images),
 and `token`, the bearer token for the HTTP API on `127.0.0.1:7717` (`LAUNCHBAY_PORT`).
 
 When a job succeeds or fails, the daemon posts a macOS notification (project, job and what it

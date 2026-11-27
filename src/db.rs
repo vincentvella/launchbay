@@ -1,7 +1,7 @@
 use anyhow::Result;
 use rusqlite::{Connection, OptionalExtension, Row, params};
 use serde::{Deserialize, Serialize};
-use std::path::Path;
+use std::{collections::BTreeMap, path::Path};
 
 /// One queued unit of work. Times are unix seconds.
 #[derive(Serialize, Deserialize, Clone, Debug)]
@@ -45,6 +45,39 @@ fn row(r: &Row) -> rusqlite::Result<Job> {
     })
 }
 
+/// One snapshot of a store listing for one locale. `fields` maps a text field to its value and
+/// `images` an image type to the sha256 of a file in the blob store.
+#[derive(Serialize, Deserialize, Clone, Debug)]
+pub struct Listing {
+    pub id: i64,
+    pub project: String,
+    pub platform: String,
+    pub locale: String,
+    pub source: String, // pulled | edited | pushed
+    pub fields: BTreeMap<String, String>,
+    pub images: BTreeMap<String, String>,
+    pub job_id: Option<i64>,
+    pub created_at: i64,
+}
+
+const LISTING_COLS: &str =
+    "id, project, platform, locale, source, fields, images, job_id, created_at";
+
+fn listing_row(r: &Row) -> rusqlite::Result<Listing> {
+    let (fields, images): (String, String) = (r.get(5)?, r.get(6)?);
+    Ok(Listing {
+        id: r.get(0)?,
+        project: r.get(1)?,
+        platform: r.get(2)?,
+        locale: r.get(3)?,
+        source: r.get(4)?,
+        fields: serde_json::from_str(&fields).unwrap_or_default(),
+        images: serde_json::from_str(&images).unwrap_or_default(),
+        job_id: r.get(7)?,
+        created_at: r.get(8)?,
+    })
+}
+
 pub struct Db(Connection);
 
 impl Db {
@@ -52,6 +85,7 @@ impl Db {
         let c = Connection::open(path)?;
         c.execute_batch(
             "PRAGMA journal_mode=WAL;
+             PRAGMA busy_timeout=5000;
              CREATE TABLE IF NOT EXISTS jobs(
                id INTEGER PRIMARY KEY AUTOINCREMENT,
                lane TEXT NOT NULL,
@@ -66,7 +100,18 @@ impl Db {
                pid INTEGER,
                error TEXT,
                cancel_requested INTEGER NOT NULL DEFAULT 0,
-               artifact TEXT);",
+               artifact TEXT);
+             CREATE TABLE IF NOT EXISTS listings(
+               id INTEGER PRIMARY KEY AUTOINCREMENT,
+               project TEXT NOT NULL,
+               platform TEXT NOT NULL,
+               locale TEXT NOT NULL,
+               source TEXT NOT NULL,
+               fields TEXT NOT NULL,
+               images TEXT NOT NULL,
+               job_id INTEGER,
+               created_at INTEGER NOT NULL);
+             CREATE INDEX IF NOT EXISTS listings_app ON listings(project, platform, locale, id);",
         )?;
         Ok(Db(c))
     }
@@ -166,5 +211,70 @@ impl Db {
         } else {
             None
         })
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn insert_listing(
+        &self,
+        project: &str,
+        platform: &str,
+        locale: &str,
+        source: &str,
+        fields: &BTreeMap<String, String>,
+        images: &BTreeMap<String, String>,
+        job: Option<i64>,
+        now: i64,
+    ) -> Result<Listing> {
+        self.0.execute(
+            "INSERT INTO listings(project, platform, locale, source, fields, images, job_id, created_at) \
+             VALUES(?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
+            params![
+                project,
+                platform,
+                locale,
+                source,
+                serde_json::to_string(fields)?,
+                serde_json::to_string(images)?,
+                job,
+                now
+            ],
+        )?;
+        Ok(self
+            .listing(self.0.last_insert_rowid())?
+            .expect("row just inserted"))
+    }
+
+    pub fn listing(&self, id: i64) -> Result<Option<Listing>> {
+        let sql = format!("SELECT {LISTING_COLS} FROM listings WHERE id = ?1");
+        Ok(self.0.query_row(&sql, [id], listing_row).optional()?)
+    }
+
+    /// An app's snapshots on one platform, newest first.
+    pub fn listings(&self, project: &str, platform: &str, limit: usize) -> Result<Vec<Listing>> {
+        let mut s = self.0.prepare(&format!(
+            "SELECT {LISTING_COLS} FROM listings WHERE project = ?1 AND platform = ?2 \
+             ORDER BY id DESC LIMIT ?3"
+        ))?;
+        Ok(
+            s.query_map(params![project, platform, limit as i64], listing_row)?
+                .collect::<rusqlite::Result<_>>()?,
+        )
+    }
+
+    /// The newest snapshot of what the store has for a locale: the last pull or push.
+    pub fn live_listing(
+        &self,
+        project: &str,
+        platform: &str,
+        locale: &str,
+    ) -> Result<Option<Listing>> {
+        let sql = format!(
+            "SELECT {LISTING_COLS} FROM listings WHERE project = ?1 AND platform = ?2 AND locale = ?3 \
+             AND source IN ('pulled', 'pushed') ORDER BY id DESC LIMIT 1"
+        );
+        Ok(self
+            .0
+            .query_row(&sql, params![project, platform, locale], listing_row)
+            .optional()?)
     }
 }
