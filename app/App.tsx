@@ -6,6 +6,7 @@ import { Text, View } from 'react-native';
 
 import type { Job } from './src/api';
 import { Button } from './src/components/Button';
+import { HistoryView } from './src/components/HistoryView';
 import { JobDetail } from './src/components/JobDetail';
 import { JobList } from './src/components/JobList';
 import { ListingsView } from './src/components/ListingsView';
@@ -46,7 +47,7 @@ export default function App() {
   const now = useNow();
   const [selectedId, setSelectedId] = useState<number | null>(null);
   const [showForm, setShowForm] = useState(false);
-  const [view, setView] = useState<'jobs' | 'listings'>('jobs');
+  const [view, setView] = useState<'history' | 'jobs' | 'listings'>('jobs');
 
   useEffect(() => {
     windowControl.setMinimumSize(900, 560);
@@ -61,6 +62,11 @@ export default function App() {
     setSelectedId(queued[0]?.id ?? null);
   }
 
+  function openJob(id: number): void {
+    setSelectedId(id);
+    setView('jobs');
+  }
+
   return (
     <View className="flex-1 bg-stone-50 dark:bg-stone-950">
       <View className="flex-row items-center gap-3 border-b border-stone-200 px-4 py-2.5 dark:border-stone-800">
@@ -70,6 +76,7 @@ export default function App() {
         </Text>
         <View className="ml-6 flex-row gap-1">
           <Button label="Jobs" onPress={() => setView('jobs')} primary={view === 'jobs'} />
+          <Button label="History" onPress={() => setView('history')} primary={view === 'history'} />
           <Button label="Store listings" onPress={() => setView('listings')} primary={view === 'listings'} />
         </View>
         <View className="ml-auto">
@@ -84,6 +91,8 @@ export default function App() {
       {showForm && token && <NewBuildForm onQueued={onQueued} token={token} />}
       {connection === 'down' && !jobs.length ? (
         <DaemonDown />
+      ) : view === 'history' && token ? (
+        <HistoryView jobs={jobs} onSelect={openJob} token={token} />
       ) : view === 'listings' && token ? (
         <ListingsView jobs={jobs} token={token} />
       ) : (
