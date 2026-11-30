@@ -26,6 +26,7 @@
     "macos": "react-native run-macos",
     "package": "react-native package-macos --build",
     "lint": "eslint .",
+    "test": "bun test src",
     "typecheck": "tsc --noEmit"
   },
   "private": true
