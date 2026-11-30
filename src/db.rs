@@ -183,6 +183,17 @@ impl Db {
         Ok(())
     }
 
+    /// Every job, oldest first.
+    pub fn all(&self) -> Result<Vec<Job>> {
+        self.query("ORDER BY id", [])
+    }
+
+    pub fn clear_artifact(&self, id: i64) -> Result<()> {
+        self.0
+            .execute("UPDATE jobs SET artifact = NULL WHERE id = ?1", [id])?;
+        Ok(())
+    }
+
     pub fn set_artifact(&self, id: i64, path: &str) -> Result<()> {
         self.0.execute(
             "UPDATE jobs SET artifact = ?2 WHERE id = ?1",

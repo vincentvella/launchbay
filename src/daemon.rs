@@ -33,6 +33,8 @@ pub struct Daemon {
     limits: HashMap<String, usize>,
     default_limit: usize,
     notify: bool,
+    /// None: only `launchbay prune` prunes.
+    prune: Option<crate::prune::Policy>,
     token: String,
     home: PathBuf,
     port: u16,
@@ -68,6 +70,7 @@ pub async fn run(
     limits: HashMap<String, usize>,
     default_limit: usize,
     notify: bool,
+    prune: Option<crate::prune::Policy>,
 ) -> Result<()> {
     // Bind before touching the db so a second daemon can't "recover" the first one's jobs.
     let listener = tokio::net::TcpListener::bind(("127.0.0.1", port))
@@ -84,6 +87,7 @@ pub async fn run(
         limits,
         default_limit,
         notify,
+        prune,
         token: crate::load_or_create_token(&home)?,
         home,
         port,
@@ -91,6 +95,9 @@ pub async fn run(
         events: broadcast::channel(256).0,
     });
     tokio::spawn(scheduler(d.clone()));
+    if let Some(policy) = d.prune {
+        tokio::spawn(prune_loop(d.clone(), policy));
+    }
 
     let app = Router::new()
         .route("/jobs", get(list).post(add))
@@ -112,6 +119,7 @@ pub async fn run(
         .route("/blobs/import", post(import_blob))
         .route("/blobs/{hash}", get(blob))
         .route("/icon", get(icon))
+        .route("/prune", post(prune_handler))
         .layer(middleware::from_fn_with_state(d.clone(), auth))
         .with_state(d.clone());
     eprintln!(
@@ -195,6 +203,45 @@ fn first_entry(dir: &FsPath) -> Option<PathBuf> {
 fn signal_group(pid: i32, sig: i32) {
     // Jobs run in their own process group, so this reaches xcodebuild/gradle children too.
     unsafe { libc::kill(-pid, sig) };
+}
+
+fn prune_now(d: &S, policy: crate::prune::Policy) -> Result<crate::prune::Summary> {
+    let ids = {
+        let db = d.db.lock().unwrap();
+        let ids = crate::prune::claim(&db, now(), policy)?;
+        for &id in &ids {
+            d.emit(&db, id); // the app drops "Submit to store" for a job whose artifact is gone
+        }
+        ids
+    };
+    Ok(crate::prune::remove(&d.home, &ids))
+}
+
+/// At start, then every 6 hours.
+async fn prune_loop(d: S, policy: crate::prune::Policy) {
+    loop {
+        let d2 = d.clone();
+        match tokio::task::spawn_blocking(move || prune_now(&d2, policy)).await {
+            Ok(Ok(s)) if s.jobs > 0 => {
+                eprintln!("pruned {} jobs' files, {} bytes", s.jobs, s.bytes)
+            }
+            Ok(Err(e)) => eprintln!("prune: {e:#}"),
+            _ => {}
+        }
+        tokio::time::sleep(Duration::from_secs(6 * 3600)).await;
+    }
+}
+
+/// `POST /prune {days, keep}`: prune now, with the given policy.
+async fn prune_handler(
+    State(d): State<S>,
+    Json(policy): Json<crate::prune::Policy>,
+) -> ApiResult<Json<crate::prune::Summary>> {
+    tokio::task::spawn_blocking(move || prune_now(&d, policy))
+        .await
+        .map_err(ise)?
+        .map(Json)
+        .map_err(ise)
 }
 
 async fn scheduler(d: S) {

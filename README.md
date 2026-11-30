@@ -214,6 +214,12 @@ and `token`, the bearer token for the HTTP API on `127.0.0.1:7717` (`LAUNCHBAY_P
 When a job succeeds or fails, the daemon posts a macOS notification (project, job and what it
 ran), so a long build doesn't need the app open; `launchbay daemon --no-notify` turns that off.
 
+Artifacts and logs are pruned when the daemon starts and every 6 hours after: a job that finished
+more than 30 days ago loses `artifacts/<id>/` and `logs/<id>.log`, except the 3 newest successful
+builds of each project and platform, and any artifact a queued submit still names. The job itself
+stays in the list and the History tab. `launchbay daemon --keep-days N --keep-builds N` changes
+the policy (`--keep-days 0` turns it off); `launchbay prune [--days N] [--keep N]` prunes now.
+
 If the daemon dies mid-job, the next start marks that job failed and stops its process group.
 
 `scripts/e2e.sh` checks all of the above against a real daemon.
