@@ -106,6 +106,7 @@ pub async fn run(
         .route("/jobs/{id}/retry", post(retry))
         .route("/builds", post(builds))
         .route("/submits", post(submits))
+        .route("/promotes", post(promotes))
         .route("/jobs/{id}/log", get(log))
         .route("/jobs/{id}/log/ws", get(log_ws))
         .route("/events", get(events_ws))
@@ -551,6 +552,40 @@ async fn submits(State(d): State<S>, Json(s): Json<NewSubmit>) -> ApiResult<Json
     Ok(Json(insert_job(
         &d,
         &format!("{platform}-submit"),
+        &cmd,
+        &project,
+        at,
+    )?))
+}
+
+#[derive(Deserialize)]
+struct NewPromote {
+    #[serde(flatten)]
+    args: crate::submit::PromoteArgs,
+    at: Option<String>,
+}
+
+/// Queues a promote (Play track move, or iOS App Review) on the platform's submit lane, checked
+/// up front like the CLI's, so a bad track or profile fails now.
+async fn promotes(State(d): State<S>, Json(p): Json<NewPromote>) -> ApiResult<Json<Job>> {
+    let mut a = p.args;
+    let project = a
+        .project
+        .as_ref()
+        .ok_or_else(|| bad("project is required"))?
+        .to_string_lossy()
+        .into_owned();
+    let project = canonical(&project)?;
+    a.project = Some(PathBuf::from(&project));
+    a.check().map_err(|e| bad(format!("{e:#}")))?;
+    crate::build::load_section(FsPath::new(&project), "submit", &a.profile)
+        .map_err(|e| bad(format!("{e:#}")))?;
+    let at = parse_at(p.at.as_deref())?;
+    let mut cmd = vec![exe()?, "run-promote".into()];
+    cmd.extend(a.to_args());
+    Ok(Json(insert_job(
+        &d,
+        &format!("{}-submit", a.platform),
         &cmd,
         &project,
         at,

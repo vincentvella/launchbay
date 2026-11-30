@@ -63,6 +63,23 @@ export function queueSubmit(token: string, job: number): Promise<Job> {
 
 export type Platform = 'android' | 'ios';
 
+/** Mirrors the daemon's `NewPromote` (PromoteArgs in src/submit.rs, plus `at`). */
+export interface NewPromote {
+  at: string;
+  from?: string;
+  platform: Platform;
+  profile: string;
+  project: string;
+  rollout?: number;
+  status?: string;
+  to: string;
+  version_code?: number;
+}
+
+export function queuePromote(token: string, promote: NewPromote): Promise<Job> {
+  return request(token, 'POST', '/promotes', promote);
+}
+
 /** Mirrors the daemon's `Listing` (src/db.rs): one locale's store listing at one moment. */
 export interface Listing {
   created_at: number;

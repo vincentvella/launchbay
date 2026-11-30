@@ -100,7 +100,7 @@ export default function App() {
           <View className="w-[380px] border-r border-stone-200 bg-white dark:border-stone-800 dark:bg-stone-900">
             <JobList jobs={jobs} now={now} onSelect={setSelectedId} selectedId={selected?.id ?? null} token={token} />
           </View>
-          {selected && token && <JobDetail job={selected} now={now} onSelect={setSelectedId} token={token} />}
+          {selected && token && <JobDetail job={selected} key={selected.id} now={now} onSelect={setSelectedId} token={token} />}
         </View>
       )}
     </View>

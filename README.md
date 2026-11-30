@@ -148,13 +148,18 @@ launchbay logs -f 12     # stream a job's log until it ends; exit code 0 only if
 
 `app/` is a macOS app on [Basalt](https://basaltjs.dev) (React Native on the desktop), styled with
 Tailwind through Uniwind. It shows the queue live, streams the selected job's log, and can queue
-builds (with a folder picker), cancel, retry and submit, and edit store listings. Each app shows
+builds (with a folder picker), cancel, retry, submit and promote, and edit store listings. Each app shows
 with its icon, from `expo.icon` in its app.json.
 
 The History tab groups finished builds by project and kind (platform, profile, `--simulator` or
 `--apk`). For each kind it shows the success rate, the median and last duration of successful runs,
 and the last 20 runs as bars; clicking a bar opens that job. It covers the 200 most recent jobs,
 the ones the daemon sends the app.
+
+A finished upload or promote job has a Promote button. It queues the same job as `launchbay
+promote` for that app and profile: on Android from a track (or a version code) to another, with an
+optional rollout or draft status; on iOS, a build to App Review. After a promote, From starts at
+the track it moved the release to, so widening a staged rollout only needs the new fraction.
 
 ```bash
 cargo install --path .        # launchbay on PATH, at a path that survives `cargo clean`
