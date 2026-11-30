@@ -2,6 +2,7 @@ mod build;
 mod daemon;
 mod db;
 mod listing;
+mod prune;
 mod service;
 mod submit;
 
@@ -56,6 +57,22 @@ enum Cmd {
         /// Don't post a macOS notification when a job succeeds or fails
         #[arg(long)]
         no_notify: bool,
+        /// Every 6 hours, delete the artifacts and logs of jobs that finished more than this many
+        /// days ago (0: never)
+        #[arg(long, default_value_t = 30)]
+        keep_days: u64,
+        /// ...but keep this many newest successful builds per project and platform, however old
+        #[arg(long, default_value_t = 3)]
+        keep_builds: usize,
+    },
+    /// Delete old jobs' artifacts and logs now (the daemon also does this every 6 hours)
+    Prune {
+        /// Jobs that finished more than this many days ago
+        #[arg(long, default_value_t = 30)]
+        days: u64,
+        /// Newest successful builds to keep per project and platform, however old
+        #[arg(long, default_value_t = 3)]
+        keep: usize,
     },
     /// Run the daemon as a launchd agent (at login, restarted if it dies)
     Service {
@@ -205,6 +222,8 @@ fn main() -> Result<()> {
             limits,
             default_limit,
             no_notify,
+            keep_days,
+            keep_builds,
         } => {
             let home = home();
             fs::DirBuilder::new()
@@ -219,6 +238,10 @@ fn main() -> Result<()> {
                 map,
                 default_limit,
                 !no_notify,
+                (keep_days > 0).then_some(prune::Policy {
+                    days: keep_days,
+                    keep: keep_builds,
+                }),
             ))
         }
         Cmd::Service { action } => match action {
@@ -341,6 +364,17 @@ fn main() -> Result<()> {
             } else {
                 print_jobs(&serde_json::from_str(&text)?);
             }
+            Ok(())
+        }
+        Cmd::Prune { days, keep } => {
+            let body = serde_json::json!({ "days": days, "keep": keep });
+            let s: serde_json::Value =
+                serde_json::from_str(&api(port, "POST", "/prune", Some(body))?)?;
+            println!(
+                "removed the files of {} jobs, {:.1} MB",
+                s["jobs"],
+                s["bytes"].as_f64().unwrap_or(0.0) / 1e6
+            );
             Ok(())
         }
         Cmd::Cancel { id } => {

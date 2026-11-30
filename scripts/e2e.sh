@@ -140,6 +140,16 @@ lb logs -f "$B" >"$LAUNCHBAY_HOME/big.ws" 2>/dev/null || fail "big log job faile
 cmp -s "$LAUNCHBAY_HOME/big.ws" "$LAUNCHBAY_HOME/logs/$B.log" || fail "streamed log differs from log file"
 ok "streams a $(wc -c <"$LAUNCHBAY_HOME/big.ws" | tr -d ' ')-byte log intact"
 
+# Prune removes finished jobs' files but keeps their rows, and leaves a running job alone.
+P=$(add -- sh -c 'echo pruning; sleep 30')
+wait_status "$P" running
+lb prune --days 0 --keep 0 | grep -q "removed the files of" || fail "prune output"
+[ ! -e "$LAUNCHBAY_HOME/logs/$B.log" ] || fail "finished job's log survived prune"
+[ -e "$LAUNCHBAY_HOME/logs/$P.log" ] || fail "prune removed a running job's log"
+lb ls | awk '{print $1}' | grep -qx "$B" || fail "pruned job's row is gone"
+lb cancel "$P" >/dev/null
+ok "prune removes finished jobs' files, keeps rows and running jobs"
+
 TOKEN=$(cat "$LAUNCHBAY_HOME/token")
 code=$(curl -s -o /dev/null -w '%{http_code}' "http://127.0.0.1:$LAUNCHBAY_PORT/jobs?token=$TOKEN")
 [ "$code" = 200 ] || fail "?token= auth got $code"
