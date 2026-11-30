@@ -8,6 +8,8 @@ import { STATUS_TEXT } from '../status';
 import { useLog } from '../useLog';
 import { Button } from './Button';
 import { LogView } from './LogView';
+import { canPromote } from '../promote';
+import { PromoteForm } from './PromoteForm';
 import { ProjectIcon } from './ProjectIcon';
 import { StatusDot } from './StatusDot';
 
@@ -25,6 +27,7 @@ function errorMessage(e: unknown): string {
 export function JobDetail({ job, now, onSelect, token }: Props) {
   const log = useLog(token, job.id);
   const [error, setError] = useState<string | null>(null);
+  const [promoting, setPromoting] = useState(false);
   const active = job.status === 'queued' || job.status === 'running';
   const when = describeWhen(job, now);
 
@@ -57,6 +60,9 @@ export function JobDetail({ job, now, onSelect, token }: Props) {
             />
           )}
           {!active && <Button label="Retry" onPress={() => act(() => retryJob(token, job.id), true)} />}
+          {canPromote(job) && (
+            <Button label={promoting ? 'Close' : 'Promote…'} onPress={() => setPromoting((p) => !p)} />
+          )}
           {isSubmittable(job) && (
             <Button label="Submit to store" onPress={() => act(() => queueSubmit(token, job.id), true)} primary />
           )}
@@ -76,6 +82,16 @@ export function JobDetail({ job, now, onSelect, token }: Props) {
         </Text>
       )}
       {error && <Text className="text-orange-700 dark:text-orange-400">{error}</Text>}
+      {promoting && canPromote(job) && (
+        <PromoteForm
+          job={job}
+          onQueued={(queued) => {
+            setPromoting(false);
+            onSelect(queued.id);
+          }}
+          token={token}
+        />
+      )}
       <LogView log={log} />
     </View>
   );

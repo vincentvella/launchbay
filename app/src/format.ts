@@ -1,6 +1,6 @@
 import type { Job } from './api';
 
-function argAfter(cmd: string[], flag: string): string {
+export function argAfter(cmd: string[], flag: string): string {
   const i = cmd.indexOf(flag);
   return i >= 0 ? (cmd[i + 1] ?? '') : '';
 }

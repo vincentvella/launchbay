@@ -562,7 +562,7 @@ fn android(a: &SubmitArgs, p: &Value, api: &str) -> Result<()> {
     Ok(())
 }
 
-#[derive(clap::Args, Clone)]
+#[derive(clap::Args, Clone, serde::Deserialize, serde::Serialize)]
 pub struct PromoteArgs {
     /// android: move a release to a Play track; ios: send a build to App Review
     #[arg(long, value_parser = ["android", "ios"])]
@@ -572,6 +572,7 @@ pub struct PromoteArgs {
     pub to: String,
     /// android: take the newest release on this track
     #[arg(long, default_value = "internal", conflicts_with = "version_code")]
+    #[serde(default = "internal")]
     pub from: String,
     /// The version code (android) or build number (ios) instead of the newest
     #[arg(long, visible_alias = "build-number")]
@@ -584,13 +585,43 @@ pub struct PromoteArgs {
     pub status: Option<String>,
     /// Submit profile from eas.json, for credentials and changesNotSentForReview
     #[arg(long, default_value = "production")]
+    #[serde(default = "production")]
     pub profile: String,
     /// The app's directory (defaults to the current one)
     #[arg(long)]
     pub project: Option<PathBuf>,
 }
 
+fn internal() -> String {
+    "internal".into()
+}
+
+fn production() -> String {
+    "production".into()
+}
+
 impl PromoteArgs {
+    /// What clap can't check (and the daemon's JSON endpoint skips clap entirely).
+    pub fn check(&self) -> Result<()> {
+        if self.platform != "android" && self.platform != "ios" {
+            bail!("platform must be android or ios, not {:?}", self.platform);
+        }
+        if let Some(f) = self.rollout {
+            parse_fraction(&f.to_string()).map_err(anyhow::Error::msg)?;
+        }
+        if self.platform == "ios" {
+            if self.to != "app-store" {
+                bail!(
+                    "on ios, --to is app-store (App Review); TestFlight is where uploads already land"
+                );
+            }
+            if self.rollout.is_some() || self.status.is_some() {
+                bail!("--rollout and --status are for android");
+            }
+        }
+        Ok(())
+    }
+
     /// Back to argv, for the job the daemon runs.
     pub fn to_args(&self) -> Vec<String> {
         let mut v = vec![
@@ -627,15 +658,8 @@ fn parse_fraction(s: &str) -> Result<f64, String> {
 pub fn promote(a: &PromoteArgs) -> Result<()> {
     let project = a.project.clone().unwrap_or(std::env::current_dir()?);
     let profile = crate::build::load_section(&project, "submit", &a.profile)?;
+    a.check()?;
     if a.platform == "ios" {
-        if a.to != "app-store" {
-            bail!(
-                "on ios, --to is app-store (App Review); TestFlight is where uploads already land"
-            );
-        }
-        if a.rollout.is_some() || a.status.is_some() {
-            bail!("--rollout and --status are for android");
-        }
         return asc_review(a, &project, &profile["ios"], ASC_API);
     }
     play_promote(a, &project, &profile["android"], PLAY_API)

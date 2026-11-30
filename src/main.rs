@@ -321,16 +321,10 @@ fn main() -> Result<()> {
         Cmd::Promote { mut args, at } => {
             let project =
                 fs::canonicalize(args.project.take().unwrap_or(std::env::current_dir()?))?;
-            args.project = Some(project.clone());
-            let mut cmd = vec![
-                std::env::current_exe()?.to_string_lossy().into_owned(),
-                "run-promote".into(),
-            ];
-            cmd.extend(args.to_args());
-            let scheduled_at = at.map(|s| parse_at(&s, Local::now())).transpose()?;
-            let lane = format!("{}-submit", args.platform);
-            let body = serde_json::json!({ "lane": lane, "cmd": cmd, "cwd": project, "scheduled_at": scheduled_at });
-            let j: Job = serde_json::from_str(&api(port, "POST", "/jobs", Some(body))?)?;
+            args.project = Some(project);
+            let mut body = serde_json::to_value(&args)?;
+            body["at"] = serde_json::json!(at);
+            let j: Job = serde_json::from_str(&api(port, "POST", "/promotes", Some(body))?)?;
             println!("queued promote job {} ({})", j.id, display_cmd(&j.cmd));
             Ok(())
         }

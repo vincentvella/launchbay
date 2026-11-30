@@ -116,6 +116,18 @@ for id in $ids; do wait_status "$id" failed; lb logs "$id" | grep -q "git init" 
 rm -rf "$P"
 ok "builds endpoint validates profiles and queues per-platform jobs"
 
+# /promotes checks up front, then queues on the submit lane (fails fast: no credentials).
+P=$(mktemp -d); echo '{"submit":{"production":{}}}' >"$P/eas.json"
+out=$(lb promote --platform ios --to beta --project "$P" 2>&1 || true); grep -q "app-store" <<<"$out" || fail "ios --to beta: $out"
+out=$(lb promote --platform android --to production --profile nope --project "$P" 2>&1 || true); grep -q 'nope' <<<"$out" || fail "bad promote profile: $out"
+(cd "$P" && lb promote --platform android --to production --rollout 0.1) >"$P/out" || fail "promote: $(cat "$P/out")"
+X=$(awk '{print $4}' "$P/out")
+wait_status "$X" failed
+[ "$(field "$X" lane)" = android-submit ] || fail "promote lane"
+[ "$(field "$X" cwd)" = "$(cd "$P" && pwd -P)" ] || fail "promote cwd: $(field "$X" cwd)"
+rm -rf "$P"
+ok "promotes endpoint validates and queues on the submit lane"
+
 # Live updates over WebSocket: `watch` sees every transition, `logs -f` streams while running.
 W=$LAUNCHBAY_HOME/watch.jsonl
 # The binary itself, not the lb function: backgrounding a function forks a subshell, and killing

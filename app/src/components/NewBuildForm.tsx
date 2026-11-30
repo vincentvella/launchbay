@@ -1,34 +1,19 @@
 import { dialog } from 'basalt-core';
 import { useState } from 'react';
-import { Switch, Text, TextInput, View } from 'react-native';
+import { Text, TextInput, View } from 'react-native';
 
 import { queueBuild } from '../api';
 import type { Job, NewBuild } from '../api';
 import { Button } from './Button';
 import { ProjectIcon } from './ProjectIcon';
 import { INPUT, PLACEHOLDER } from './styles';
+import { Toggle } from './Toggle';
 
 const PLATFORMS: { label: string; value: NewBuild['platform'] }[] = [
   { label: 'iOS', value: 'ios' },
   { label: 'Android', value: 'android' },
   { label: 'Both', value: 'all' },
 ];
-
-
-interface ToggleProps {
-  label: string;
-  onChange: (on: boolean) => void;
-  value: boolean;
-}
-
-function Toggle({ label, onChange, value }: ToggleProps) {
-  return (
-    <View className="flex-row items-center gap-1.5">
-      <Switch accessibilityLabel={label} onValueChange={onChange} value={value} />
-      <Text className="text-stone-900 dark:text-stone-100">{label}</Text>
-    </View>
-  );
-}
 
 interface Props {
   onQueued: (jobs: Job[]) => void;
