@@ -127,6 +127,8 @@ mod tests {
             error: None,
             cancel_requested: false,
             artifact: (status == "succeeded").then(|| format!("/h/artifacts/{id}/app.aab")),
+            ccache_hits: None,
+            ccache_misses: None,
         }
     }
 

@@ -50,7 +50,9 @@ Each build job:
 Since every job starts from a fresh copy, Android builds use Gradle's local build cache
 (`--build-cache`) and, when `ccache` is on the daemon's PATH, ccache for the native CMake builds
 (`brew install ccache`). For Helm, that took a warm Android build from 184s to 74s, with every
-native compile a ccache hit.
+native compile a ccache hit. Each build counts its own hits and misses (through `CCACHE_STATSLOG`,
+so overlapping builds don't mix), prints them at the end of the log, and the History tab shows the
+latest hit rate per kind.
 Dependencies come from the package manager's own global cache.
 
 From an eas.json profile it reads `extends`, `env`, `distribution` (`internal` exports for release
@@ -154,7 +156,8 @@ with its icon, from `expo.icon` in its app.json.
 The History tab groups finished builds by project and kind (platform, profile, `--simulator` or
 `--apk`). For each kind it shows the success rate, the median and last duration of successful runs,
 and the last 20 runs as bars; clicking a bar opens that job. It covers the 200 most recent jobs,
-the ones the daemon sends the app.
+the ones the daemon sends the app. Android kinds also show the ccache hit rate of their latest
+successful build.
 
 A finished upload or promote job has a Promote button. It queues the same job as `launchbay
 promote` for that app and profile: on Android from a track (or a version code) to another, with an

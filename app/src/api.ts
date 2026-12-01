@@ -10,6 +10,9 @@ export type JobStatus = 'canceled' | 'failed' | 'queued' | 'running' | 'succeede
 export interface Job {
   artifact: string | null;
   cancel_requested: boolean;
+  /** Set on Android builds when ccache ran: native compiles served from the cache, and run fresh. */
+  ccache_hits?: number | null;
+  ccache_misses?: number | null;
   cmd: string[];
   created_at: number;
   cwd: string;

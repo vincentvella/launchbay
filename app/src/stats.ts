@@ -13,12 +13,21 @@ export interface BuildStats {
   medianSeconds: number | null;
   lastSeconds: number | null;
   lastFinishedAt: number;
+  /** ccache hit rate (0 to 1) of the newest successful run that recorded one. */
+  ccacheHitRate: number | null;
 }
 
 export const RECENT = 20;
 
 function seconds(job: Job): number {
   return (job.finished_at ?? 0) - (job.started_at ?? 0);
+}
+
+/** Hits over all cached compiles, or null when the job recorded none. */
+export function ccacheHitRate(job: Job): number | null {
+  const hits = job.ccache_hits ?? 0;
+  const total = hits + (job.ccache_misses ?? 0);
+  return total ? hits / total : null;
 }
 
 function median(values: number[]): number | null {
@@ -57,7 +66,9 @@ export function buildStats(jobs: Job[]): BuildStats[] {
     const runs = [...group].sort((a, b) => a.id - b.id).slice(-RECENT);
     const ok = runs.filter((j) => j.status === 'succeeded');
     const last = runs[runs.length - 1];
+    const withCcache = ok.filter((j) => ccacheHitRate(j) !== null);
     stats.push({
+      ccacheHitRate: withCcache.length ? ccacheHitRate(withCcache[withCcache.length - 1]) : null,
       failed: runs.length - ok.length,
       key,
       label: kind(last),

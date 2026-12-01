@@ -20,10 +20,15 @@ pub struct Job {
     pub error: Option<String>,
     pub cancel_requested: bool,
     pub artifact: Option<String>,
+    /// Native compiles ccache served from the cache, and those it had to run, in an Android build.
+    #[serde(default)]
+    pub ccache_hits: Option<i64>,
+    #[serde(default)]
+    pub ccache_misses: Option<i64>,
 }
 
 const COLS: &str = "id, lane, cmd, cwd, status, scheduled_at, created_at, started_at, \
-                    finished_at, exit_code, pid, error, cancel_requested, artifact";
+                    finished_at, exit_code, pid, error, cancel_requested, artifact, ccache_hits, ccache_misses";
 
 fn row(r: &Row) -> rusqlite::Result<Job> {
     let cmd: String = r.get(2)?;
@@ -42,6 +47,8 @@ fn row(r: &Row) -> rusqlite::Result<Job> {
         error: r.get(11)?,
         cancel_requested: r.get(12)?,
         artifact: r.get(13)?,
+        ccache_hits: r.get(14)?,
+        ccache_misses: r.get(15)?,
     })
 }
 
@@ -113,6 +120,18 @@ impl Db {
                created_at INTEGER NOT NULL);
              CREATE INDEX IF NOT EXISTS listings_app ON listings(project, platform, locale, id);",
         )?;
+        // Columns added after the first release.
+        let has_ccache: bool = c.query_row(
+            "SELECT COUNT(*) FROM pragma_table_info('jobs') WHERE name = 'ccache_hits'",
+            [],
+            |r| r.get(0),
+        )?;
+        if !has_ccache {
+            c.execute_batch(
+                "ALTER TABLE jobs ADD COLUMN ccache_hits INTEGER;
+                 ALTER TABLE jobs ADD COLUMN ccache_misses INTEGER;",
+            )?;
+        }
         Ok(Db(c))
     }
 
@@ -198,6 +217,14 @@ impl Db {
         self.0.execute(
             "UPDATE jobs SET artifact = ?2 WHERE id = ?1",
             params![id, path],
+        )?;
+        Ok(())
+    }
+
+    pub fn set_ccache(&self, id: i64, hits: i64, misses: i64) -> Result<()> {
+        self.0.execute(
+            "UPDATE jobs SET ccache_hits = ?2, ccache_misses = ?3 WHERE id = ?1",
+            params![id, hits, misses],
         )?;
         Ok(())
     }
