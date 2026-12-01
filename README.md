@@ -242,6 +242,8 @@ more than 30 days ago loses `artifacts/<id>/` and `logs/<id>.log`, except the 3 
 builds of each project and platform, and any artifact a queued submit still names. The job itself
 stays in the list and the History tab. `launchbay daemon --keep-days N --keep-builds N` changes
 the policy (`--keep-days 0` turns it off); `launchbay prune [--days N] [--keep N]` prunes now.
+The same pass deletes listing images in `blobs/` that no snapshot uses any more, once they're a day
+old (an image just imported may still be waiting in an unsaved edit).
 
 If the daemon dies mid-job, the next start marks that job failed and stops its process group.
 

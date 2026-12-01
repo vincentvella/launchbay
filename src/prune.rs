@@ -21,7 +21,37 @@ pub struct Policy {
 #[derive(Debug, Default, Serialize)]
 pub struct Summary {
     pub jobs: usize,
+    /// Listing images no snapshot uses any more.
+    pub blobs: usize,
     pub bytes: u64,
+}
+
+/// Images written this recently stay even if unused: an import waits in an unsaved draft.
+const BLOB_GRACE_SECS: u64 = 86_400;
+
+/// Deletes the listing images in `<home>/blobs` that no snapshot names (`used`), unless written
+/// within the grace period. Call under the db lock, so a save can't start using one meanwhile.
+pub fn remove_unused_blobs(home: &Path, used: &HashSet<String>, s: &mut Summary) {
+    let Ok(entries) = fs::read_dir(home.join("blobs")) else {
+        return;
+    };
+    let now = std::time::SystemTime::now();
+    for e in entries.flatten() {
+        let name = e.file_name().to_string_lossy().into_owned();
+        let Ok(meta) = e.metadata() else { continue };
+        let recent = meta
+            .modified()
+            .ok()
+            .and_then(|m| now.duration_since(m).ok())
+            .is_none_or(|age| age.as_secs() < BLOB_GRACE_SECS);
+        if used.contains(&name) || recent || !meta.is_file() {
+            continue;
+        }
+        if fs::remove_file(e.path()).is_ok() {
+            s.blobs += 1;
+            s.bytes += meta.len();
+        }
+    }
 }
 
 fn active(j: &Job) -> bool {
@@ -159,6 +189,30 @@ mod tests {
         let mut ids = select(&jobs, NOW, Policy { days: 30, keep: 2 });
         ids.sort();
         assert_eq!(ids, vec![1, 3]);
+    }
+
+    #[test]
+    fn unused_old_blobs_go_and_used_or_recent_ones_stay() {
+        let home = std::env::temp_dir().join(format!("lb-blobs-{}", std::process::id()));
+        let blobs = home.join("blobs");
+        fs::create_dir_all(&blobs).unwrap();
+        let old = std::time::SystemTime::now() - std::time::Duration::from_secs(2 * 86_400);
+        for (name, aged) in [("used", true), ("unused", true), ("fresh", false)] {
+            let f = fs::File::create(blobs.join(name)).unwrap();
+            f.set_len(7).unwrap();
+            if aged {
+                f.set_modified(old).unwrap();
+            }
+        }
+        let mut s = Summary::default();
+        remove_unused_blobs(&home, &HashSet::from(["used".to_string()]), &mut s);
+        assert_eq!((s.blobs, s.bytes), (1, 7));
+        assert!(
+            !blobs.join("unused").exists()
+                && blobs.join("used").exists()
+                && blobs.join("fresh").exists()
+        );
+        fs::remove_dir_all(&home).unwrap();
     }
 
     #[test]

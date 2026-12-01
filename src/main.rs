@@ -383,8 +383,9 @@ fn main() -> Result<()> {
             let s: serde_json::Value =
                 serde_json::from_str(&api(port, "POST", "/prune", Some(body))?)?;
             println!(
-                "removed the files of {} jobs, {:.1} MB",
+                "removed the files of {} jobs and {} unused listing images, {:.1} MB",
                 s["jobs"],
+                s["blobs"],
                 s["bytes"].as_f64().unwrap_or(0.0) / 1e6
             );
             Ok(())

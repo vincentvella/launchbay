@@ -207,15 +207,20 @@ fn signal_group(pid: i32, sig: i32) {
 }
 
 fn prune_now(d: &S, policy: crate::prune::Policy) -> Result<crate::prune::Summary> {
+    let mut blobs = crate::prune::Summary::default();
     let ids = {
         let db = d.db.lock().unwrap();
         let ids = crate::prune::claim(&db, now(), policy)?;
         for &id in &ids {
             d.emit(&db, id); // the app drops "Submit to store" for a job whose artifact is gone
         }
+        crate::prune::remove_unused_blobs(&d.home, &db.listing_images()?, &mut blobs);
         ids
     };
-    Ok(crate::prune::remove(&d.home, &ids))
+    let mut s = crate::prune::remove(&d.home, &ids);
+    s.blobs = blobs.blobs;
+    s.bytes += blobs.bytes;
+    Ok(s)
 }
 
 /// At start, then every 6 hours.
@@ -223,9 +228,10 @@ async fn prune_loop(d: S, policy: crate::prune::Policy) {
     loop {
         let d2 = d.clone();
         match tokio::task::spawn_blocking(move || prune_now(&d2, policy)).await {
-            Ok(Ok(s)) if s.jobs > 0 => {
-                eprintln!("pruned {} jobs' files, {} bytes", s.jobs, s.bytes)
-            }
+            Ok(Ok(s)) if s.jobs + s.blobs > 0 => eprintln!(
+                "pruned {} jobs' files and {} unused listing images, {} bytes",
+                s.jobs, s.blobs, s.bytes
+            ),
             Ok(Err(e)) => eprintln!("prune: {e:#}"),
             _ => {}
         }
