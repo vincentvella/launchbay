@@ -116,6 +116,11 @@ export function queueListing(
   return request(token, 'POST', `/listings/${action}`, job);
 }
 
+/** Queues `launchbay screenshots` for one platform; the app's launchbay.json says what to capture. */
+export async function queueScreenshots(token: string, project: string, platform: Platform): Promise<Job[]> {
+  return request(token, 'POST', '/screenshots', { platform, project });
+}
+
 export async function importImage(token: string, path: string): Promise<string> {
   const { hash } = await request<{ hash: string }>(token, 'POST', '/blobs/import', { path });
   return hash;

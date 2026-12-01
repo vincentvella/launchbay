@@ -2,7 +2,7 @@ import { dialog } from 'basalt-core';
 import { useEffect, useMemo, useState } from 'react';
 import { Image, Pressable, ScrollView, Text, TextInput, View } from 'react-native';
 
-import { blobUrl, importImage, listListings, queueListing, saveListing } from '../api';
+import { blobUrl, importImage, listListings, queueListing, queueScreenshots, saveListing } from '../api';
 import type { Job, Listing, Platform } from '../api';
 import { describeJob } from '../format';
 import { MAX_SCREENSHOTS, SCREENSHOT_SETS, screenshots, withScreenshots } from '../screenshots';
@@ -94,9 +94,13 @@ export function ListingsView({ jobs, token }: Props) {
 
   const [reloads, setReloads] = useState(0);
 
-  // This app's pull and push jobs on this platform, newest first; the list reloads whenever one changes state.
+  // This app's pull, push and screenshot jobs on this platform, newest first; the list reloads whenever one
+  // changes state.
   const listingJobs = jobs.filter(
-    (j) => j.cmd[1] === 'run-listing' && j.cwd === project && j.cmd[j.cmd.indexOf('--platform') + 1] === platform,
+    (j) =>
+      (j.cmd[1] === 'run-listing' || j.cmd[1] === 'run-screenshots') &&
+      j.cwd === project &&
+      j.cmd[j.cmd.indexOf('--platform') + 1] === platform,
   );
   const lastJob = listingJobs[0] ?? null;
   const jobsKey = listingJobs.map((j) => `${j.id}:${j.status}`).join();
@@ -152,6 +156,7 @@ export function ListingsView({ jobs, token }: Props) {
   }
 
   const pull = () => act(async () => project && (await queueListing(token, 'pull', { platform, project })));
+  const capture = () => act(async () => project && (await queueScreenshots(token, project, platform)));
   const push = () =>
     act(async () => project && (await queueListing(token, 'push', { ids: pending.map((l) => l.id), platform, project })));
   const save = () =>
@@ -244,6 +249,7 @@ export function ListingsView({ jobs, token }: Props) {
           <Button label="Android" onPress={() => setPlatform('android')} primary={platform === 'android'} />
         </View>
         <View className="ml-auto flex-row gap-2">
+          <Button label="Capture screenshots" onPress={capture} />
           <Button label="Pull from store" onPress={pull} />
           <Button
             disabled={!pending.length}
