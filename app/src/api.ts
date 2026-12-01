@@ -116,6 +116,16 @@ export function queueListing(
   return request(token, 'POST', `/listings/${action}`, job);
 }
 
+/** Apps with jobs or listings whose folders still exist, most recently used first, minus hidden ones. */
+export function listProjects(token: string): Promise<string[]> {
+  return request(token, 'GET', '/projects');
+}
+
+/** Takes an app out of the picker until it gets a new job. */
+export async function hideProject(token: string, project: string): Promise<void> {
+  await request(token, 'POST', '/projects/hide', { project });
+}
+
 /** Queues `launchbay screenshots` for one platform; the app's launchbay.json says what to capture. */
 export async function queueScreenshots(token: string, project: string, platform: Platform): Promise<Job[]> {
   return request(token, 'POST', '/screenshots', { platform, project });
