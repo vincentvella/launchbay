@@ -267,6 +267,18 @@ impl Asc {
     }
 }
 
+impl Asc {
+    pub(crate) fn delete(&self, path: &str, what: &str) -> Result<Value> {
+        write_hint(read(
+            self.http
+                .delete(&format!("{}{path}", self.api))
+                .header("Authorization", &self.auth)
+                .call(),
+            what,
+        ))
+    }
+}
+
 /// Uploading and reading work with a Developer key; changing versions and submitting don't.
 fn write_hint(r: Result<Value>) -> Result<Value> {
     r.map_err(|e| {

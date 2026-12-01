@@ -8,7 +8,7 @@ use anyhow::{Context, Result, bail};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use std::{
-    collections::BTreeMap,
+    collections::{BTreeMap, HashMap},
     fs,
     path::{Path, PathBuf},
 };
@@ -37,6 +37,18 @@ const PLAY_SCREENSHOTS: [&str; 3] = [
     "tenInchScreenshots",
 ];
 const MAX_SCREENSHOTS: usize = 8;
+/// App Store screenshot sets launchbay edits (iPhone 6.9", 6.5", iPad 13"), up to 10 each, stored
+/// like Play's: `APP_IPHONE_67.1` .. `.10`. Other display types are left as they are.
+const ASC_SCREENSHOTS: [&str; 3] = ["APP_IPHONE_67", "APP_IPHONE_65", "APP_IPAD_PRO_3GEN_129"];
+const MAX_ASC_SCREENSHOTS: usize = 10;
+
+fn screenshot_sets(platform: &str) -> (&'static [&'static str], usize) {
+    match platform {
+        "android" => (&PLAY_SCREENSHOTS, MAX_SCREENSHOTS),
+        "ios" => (&ASC_SCREENSHOTS, MAX_ASC_SCREENSHOTS),
+        _ => (&[], 0),
+    }
+}
 
 /// The text fields of a platform's listing, or None for an unknown platform.
 pub fn fields(platform: &str) -> Option<Vec<&'static str>> {
@@ -47,19 +59,16 @@ pub fn fields(platform: &str) -> Option<Vec<&'static str>> {
     }
 }
 
-/// Whether a push can send this image key. iOS has none: its store icon comes from the build, so
-/// a pull records it for display only.
+/// Whether a push can send this image key: Play's icon and feature graphic, and either store's
+/// numbered screenshots. The iOS icon comes from the build, so a pull records it for display only.
 pub fn editable_image(platform: &str, key: &str) -> bool {
-    if platform != "android" {
-        return false;
-    }
-    if PLAY_IMAGES.contains(&key) {
+    if platform == "android" && PLAY_IMAGES.contains(&key) {
         return true;
     }
+    let (sets, max) = screenshot_sets(platform);
     key.split_once('.').is_some_and(|(kind, n)| {
-        PLAY_SCREENSHOTS.contains(&kind)
-            && n.parse::<usize>()
-                .is_ok_and(|n| (1..=MAX_SCREENSHOTS).contains(&n))
+        sets.contains(&kind)
+            && n.parse::<usize>().is_ok_and(|n| (1..=max).contains(&n))
             && !n.starts_with('0')
     })
 }
@@ -69,11 +78,19 @@ fn image_kind(key: &str) -> &str {
     key.split_once('.').map_or(key, |(kind, _)| kind)
 }
 
-/// The hashes of each image type, in order (keys sort `.1` .. `.8`).
+/// The hashes of each image type, in order (`.2` before `.10`).
 fn by_kind(images: &Map) -> BTreeMap<&str, Vec<&str>> {
+    let mut keyed: Vec<(&str, usize, &str)> = images
+        .iter()
+        .map(|(key, hash)| {
+            let n = key.split_once('.').and_then(|(_, n)| n.parse().ok());
+            (image_kind(key), n.unwrap_or(0), hash.as_str())
+        })
+        .collect();
+    keyed.sort();
     let mut out: BTreeMap<&str, Vec<&str>> = BTreeMap::new();
-    for (key, hash) in images {
-        out.entry(image_kind(key)).or_default().push(hash);
+    for (kind, _, hash) in keyed {
+        out.entry(kind).or_default().push(hash);
     }
     out
 }
@@ -125,10 +142,13 @@ fn run_with(home: &Path, api: &str, a: &ListingArgs) -> Result<()> {
     let live = match a.platform.as_str() {
         "ios" => {
             let asc = Asc::connect(&a.project, p, api)?;
-            if a.push {
-                ios_push(&asc, &rows)?;
-            }
-            ios_pull(&asc, home)?
+            let known = if a.push {
+                let base = |locale: &str| db.live_listing(&project, "ios", locale);
+                ios_push(&asc, home, &rows, base)?
+            } else {
+                HashMap::new()
+            };
+            ios_pull(&asc, home, &known)?
         }
         "android" => {
             let play = Play::connect(&a.project, p, api)?;
@@ -282,9 +302,76 @@ fn asc_localizations(asc: &Asc, info: &str, version: &str) -> Result<(Value, Val
     ))
 }
 
-fn ios_pull(asc: &Asc, home: &Path) -> Result<Vec<Live>> {
+/// A version localization's screenshot sets launchbay edits: display type -> (set id, screenshots
+/// in store order).
+fn asc_sets(asc: &Asc, loc: &str) -> Result<BTreeMap<String, (String, Vec<Value>)>> {
+    let sets = asc.get(
+        &format!("/v1/appStoreVersionLocalizations/{loc}/appScreenshotSets?limit=50"),
+        "listing screenshot sets",
+    )?;
+    let mut out = BTreeMap::new();
+    for set in ids(&sets) {
+        let (Some(id), Some(kind)) = (
+            set["id"].as_str(),
+            set["attributes"]["screenshotDisplayType"].as_str(),
+        ) else {
+            continue;
+        };
+        if !ASC_SCREENSHOTS.contains(&kind) {
+            continue;
+        }
+        let shots = asc.get(
+            &format!("/v1/appScreenshotSets/{id}/appScreenshots?limit=50"),
+            "listing screenshots",
+        )?;
+        let shots = ids(&shots).into_iter().cloned().collect();
+        out.insert(kind.to_string(), (id.to_string(), shots));
+    }
+    Ok(out)
+}
+
+/// A screenshot as a blob: the one just uploaded if we know it (Apple may still be processing
+/// it), else Apple's rendering at full size.
+fn asc_shot(shot: &Value, home: &Path, known: &HashMap<String, String>) -> Result<Option<String>> {
+    if let Some(hash) = shot["id"].as_str().and_then(|id| known.get(id)) {
+        return Ok(Some(hash.clone()));
+    }
+    let asset = &shot["attributes"]["imageAsset"];
+    let (Some(template), Some(w), Some(h)) = (
+        asset["templateUrl"].as_str(),
+        asset["width"].as_u64(),
+        asset["height"].as_u64(),
+    ) else {
+        return Ok(None);
+    };
+    let url = template
+        .replace("{w}", &w.to_string())
+        .replace("{h}", &h.to_string())
+        .replace("{f}", "png");
+    Ok(Some(put_blob(home, &download(&url)?)?))
+}
+
+/// `known`: screenshot id -> blob hash of what a push just uploaded.
+fn ios_pull(asc: &Asc, home: &Path, known: &HashMap<String, String>) -> Result<Vec<Live>> {
     let (info, version) = asc_targets(asc)?;
     let (info_locs, version_locs) = asc_localizations(asc, &info, &version)?;
+    let mut shots: BTreeMap<String, Map> = BTreeMap::new();
+    for l in ids(&version_locs) {
+        let (Some(id), Some(locale)) = (l["id"].as_str(), l["attributes"]["locale"].as_str())
+        else {
+            continue;
+        };
+        let images = shots.entry(locale.into()).or_default();
+        for (kind, (_, list)) in asc_sets(asc, id)? {
+            let mut n = 0;
+            for shot in &list {
+                if let Some(hash) = asc_shot(shot, home, known)? {
+                    n += 1;
+                    images.insert(format!("{kind}.{n}"), hash);
+                }
+            }
+        }
+    }
     let mut by_locale: BTreeMap<String, Map> = BTreeMap::new();
     for (locs, keys) in [
         (&info_locs, &INFO_FIELDS[..]),
@@ -310,10 +397,14 @@ fn ios_pull(asc: &Asc, home: &Path) -> Result<Vec<Live>> {
     };
     Ok(by_locale
         .into_iter()
-        .map(|(locale, fields)| Live {
-            locale,
-            fields,
-            images: images.clone(),
+        .map(|(locale, fields)| {
+            let mut images = images.clone();
+            images.extend(shots.remove(&locale).unwrap_or_default());
+            Live {
+                locale,
+                fields,
+                images,
+            }
         })
         .collect())
 }
@@ -335,11 +426,23 @@ fn ios_icon(asc: &Asc, home: &Path) -> Result<Option<String>> {
     Ok(Some(put_blob(home, &download(&url)?)?))
 }
 
-/// Writes each snapshot's changed fields to its locale, creating the locale if the store lacks it.
-fn ios_push(asc: &Asc, rows: &[Listing]) -> Result<()> {
+/// Writes each snapshot's changed fields to its locale, creating the locale if the store lacks it,
+/// then its changed screenshot sets. Returns the ids of uploaded screenshots with their hashes.
+fn ios_push(
+    asc: &Asc,
+    home: &Path,
+    rows: &[Listing],
+    base: impl Fn(&str) -> Result<Option<Listing>>,
+) -> Result<HashMap<String, String>> {
     let (info, version) = asc_targets(asc)?;
     let (info_locs, version_locs) = asc_localizations(asc, &info, &version)?;
+    let mut known = HashMap::new();
     for r in rows {
+        let mut version_loc = ids(&version_locs)
+            .into_iter()
+            .find(|l| l["attributes"]["locale"] == r.locale.as_str())
+            .and_then(|l| l["id"].as_str())
+            .map(String::from);
         let targets = [
             (
                 &info_locs,
@@ -386,17 +489,171 @@ fn ios_push(asc: &Asc, rows: &[Listing]) -> Result<()> {
                 None => {
                     let mut attributes = changed;
                     attributes.insert("locale".into(), json!(r.locale));
-                    asc.post(
+                    let created = asc.post(
                         &format!("/v1/{kind}"),
                         json!({ "data": { "type": kind, "attributes": attributes,
                             "relationships": { parent: { "data": { "type": parent_kind, "id": parent_id } } } } }),
                         &format!("adding {kind} {}", r.locale),
-                    )?
+                    )?;
+                    if kind == "appStoreVersionLocalizations" {
+                        version_loc = created["data"]["id"].as_str().map(String::from);
+                    }
+                    created
                 }
             };
         }
+        let before = base(&r.locale)?.map(|l| l.images).unwrap_or_default();
+        let (old, new) = (by_kind(&before), by_kind(&r.images));
+        let changed: Vec<&str> = ASC_SCREENSHOTS
+            .into_iter()
+            .filter(|k| old.get(k) != new.get(k))
+            .collect();
+        if changed.is_empty() {
+            continue;
+        }
+        let loc = match version_loc {
+            Some(id) => id,
+            None => asc
+                .post(
+                    "/v1/appStoreVersionLocalizations",
+                    json!({ "data": { "type": "appStoreVersionLocalizations",
+                        "attributes": { "locale": r.locale },
+                        "relationships": { "appStoreVersion": { "data": { "type": "appStoreVersions", "id": version } } } } }),
+                    &format!("adding appStoreVersionLocalizations {}", r.locale),
+                )?["data"]["id"]
+                .as_str()
+                .context("App Store Connect returned a localization without an id")?
+                .to_string(),
+        };
+        let mut live = asc_sets(asc, &loc)?;
+        for kind in changed {
+            let empty = Vec::new();
+            let (old, new) = (
+                old.get(kind).unwrap_or(&empty),
+                new.get(kind).unwrap_or(&empty),
+            );
+            let (set, shots) = live.remove(kind).unzip();
+            let shots = shots.unwrap_or_default();
+            let mut live_ids: Vec<Option<&str>> = shots.iter().map(|s| s["id"].as_str()).collect();
+            if live_ids.len() != old.len() {
+                bail!(
+                    "the store's {kind} screenshots for {} changed since the last pull; pull, then edit again",
+                    r.locale
+                );
+            }
+            println!("==> {} {kind}: {} screenshots", r.locale, new.len());
+            let set = match set {
+                Some(id) => id,
+                None => asc
+                    .post(
+                        "/v1/appScreenshotSets",
+                        json!({ "data": { "type": "appScreenshotSets",
+                            "attributes": { "screenshotDisplayType": kind },
+                            "relationships": { "appStoreVersionLocalization": { "data": { "type": "appStoreVersionLocalizations", "id": loc } } } } }),
+                        &format!("adding the {} {kind} set", r.locale),
+                    )?["data"]["id"]
+                    .as_str()
+                    .context("App Store Connect returned a screenshot set without an id")?
+                    .to_string(),
+            };
+            // Keep what the store already has (matched by the hash pulled for it), upload the rest.
+            let mut order = Vec::new();
+            for (n, hash) in new.iter().enumerate() {
+                let reused = old
+                    .iter()
+                    .zip(live_ids.iter_mut())
+                    .find(|(h, id)| *h == hash && id.is_some())
+                    .and_then(|(_, id)| id.take());
+                let id = match reused {
+                    Some(id) => id.to_string(),
+                    None => {
+                        let id = asc_upload(asc, home, &set, hash, &format!("{kind}-{}", n + 1))?;
+                        known.insert(id.clone(), hash.to_string());
+                        id
+                    }
+                };
+                order.push(id);
+            }
+            for id in live_ids.into_iter().flatten() {
+                asc.delete(&format!("/v1/appScreenshots/{id}"), "removing a screenshot")?;
+            }
+            if order.is_empty() {
+                asc.delete(
+                    &format!("/v1/appScreenshotSets/{set}"),
+                    "removing an emptied set",
+                )?;
+            } else {
+                let data: Vec<Value> = order
+                    .iter()
+                    .map(|id| json!({ "type": "appScreenshots", "id": id }))
+                    .collect();
+                asc.patch(
+                    &format!("/v1/appScreenshotSets/{set}/relationships/appScreenshots"),
+                    json!({ "data": data }),
+                    "ordering screenshots",
+                )?;
+            }
+        }
     }
-    Ok(())
+    Ok(known)
+}
+
+/// Uploads one screenshot into a set: reserve it, send the bytes as Apple's upload operations
+/// say, then mark it uploaded with its MD5. Returns the screenshot's id.
+fn asc_upload(asc: &Asc, home: &Path, set: &str, hash: &str, name: &str) -> Result<String> {
+    use md5::Digest as _;
+    let path =
+        blob_path(home, hash).with_context(|| format!("image {hash} is not in the blob store"))?;
+    let bytes = fs::read(path)?;
+    let ext = if image_type(&bytes) == "image/png" {
+        "png"
+    } else {
+        "jpg"
+    };
+    let reserved = asc.post(
+        "/v1/appScreenshots",
+        json!({ "data": { "type": "appScreenshots",
+            "attributes": { "fileName": format!("{name}.{ext}"), "fileSize": bytes.len() },
+            "relationships": { "appScreenshotSet": { "data": { "type": "appScreenshotSets", "id": set } } } } }),
+        "reserving a screenshot",
+    )?;
+    let id = reserved["data"]["id"]
+        .as_str()
+        .context("App Store Connect returned a screenshot without an id")?
+        .to_string();
+    for op in reserved["data"]["attributes"]["uploadOperations"]
+        .as_array()
+        .into_iter()
+        .flatten()
+    {
+        let offset = op["offset"].as_u64().unwrap_or(0) as usize;
+        let length = op["length"].as_u64().unwrap_or(bytes.len() as u64) as usize;
+        let part = bytes
+            .get(offset..offset + length)
+            .context("an upload operation is outside the file")?;
+        let mut req = ureq::http::Request::builder()
+            .method(op["method"].as_str().unwrap_or("PUT"))
+            .uri(
+                op["url"]
+                    .as_str()
+                    .context("an upload operation has no url")?,
+            );
+        for h in op["requestHeaders"].as_array().into_iter().flatten() {
+            if let (Some(k), Some(v)) = (h["name"].as_str(), h["value"].as_str()) {
+                req = req.header(k, v);
+            }
+        }
+        let res = asc.http.run(req.body(part.to_vec())?);
+        read(res, "uploading a screenshot")?;
+    }
+    let md5 = hex(&md5::Md5::digest(&bytes));
+    asc.patch(
+        &format!("/v1/appScreenshots/{id}"),
+        json!({ "data": { "type": "appScreenshots", "id": id,
+            "attributes": { "uploaded": true, "sourceFileChecksum": md5 } } }),
+        "committing a screenshot",
+    )?;
+    Ok(id)
 }
 
 // ---- Google Play ----
@@ -680,6 +937,48 @@ mod tests {
                     ("GET", p) if p.starts_with("/v1/builds?") => ok(json!({ "data": [{ "attributes": {
                         "iconAssetToken": { "templateUrl": format!("{me}/img/{{w}}x{{h}}bb.{{f}}") } } }] })),
                     ("GET", "/img/512x512bb.png") => (StatusCode::OK, PNG.to_vec()),
+                    ("GET", p) if p.starts_with("/v1/appStoreVersionLocalizations/vl1/appScreenshotSets") => ok(json!({ "data": [
+                        { "id": "set67", "attributes": { "screenshotDisplayType": "APP_IPHONE_67" } },
+                        { "id": "setw", "attributes": { "screenshotDisplayType": "APP_WATCH_ULTRA" } },
+                    ] })),
+                    ("GET", p) if p.starts_with("/v1/appScreenshotSets/set67/appScreenshots") => ok(json!({ "data": [
+                        { "id": "sA", "attributes": { "imageAsset": { "templateUrl": format!("{me}/img/{{w}}x{{h}}A.{{f}}"), "width": 1290, "height": 2796 } } },
+                        { "id": "sB", "attributes": { "imageAsset": { "templateUrl": format!("{me}/img/{{w}}x{{h}}B.{{f}}"), "width": 1290, "height": 2796 } } },
+                    ] })),
+                    ("GET", "/img/1290x2796A.png") => (StatusCode::OK, b"\x89PNG\r\n\x1a\nA".to_vec()),
+                    ("GET", "/img/1290x2796B.png") => (StatusCode::OK, b"\x89PNG\r\n\x1a\nB".to_vec()),
+                    ("POST", "/v1/appScreenshotSets") => {
+                        let v: Value = serde_json::from_slice(&body).unwrap();
+                        assert_eq!(v["data"]["attributes"]["screenshotDisplayType"], "APP_IPAD_PRO_3GEN_129");
+                        assert_eq!(v["data"]["relationships"]["appStoreVersionLocalization"]["data"]["id"], "vl1");
+                        ok(json!({ "data": { "id": "setpad" } }))
+                    }
+                    ("POST", "/v1/appScreenshots") => {
+                        let v: Value = serde_json::from_slice(&body).unwrap();
+                        let name = v["data"]["attributes"]["fileName"].as_str().unwrap().to_string();
+                        let size = v["data"]["attributes"]["fileSize"].as_u64().unwrap();
+                        ok(json!({ "data": { "id": name, "attributes": { "uploadOperations": [{
+                            "method": "PUT", "url": format!("{me}/upload/{name}"), "offset": 0, "length": size,
+                            "requestHeaders": [{ "name": "Content-Type", "value": "image/png" }],
+                        }] } } }))
+                    }
+                    ("PUT", p) if p.starts_with("/upload/") => {
+                        assert_eq!(parts.headers["content-type"], "image/png");
+                        assert!(&body[..] == b"\x89PNG\r\n\x1a\nC" || &body[..] == b"\x89PNG\r\n\x1a\nA");
+                        ok(json!({}))
+                    }
+                    ("PATCH", p) if p.starts_with("/v1/appScreenshots/") => {
+                        let v: Value = serde_json::from_slice(&body).unwrap();
+                        assert_eq!(v["data"]["attributes"]["uploaded"], true);
+                        assert_eq!(v["data"]["attributes"]["sourceFileChecksum"].as_str().unwrap().len(), 32);
+                        ok(v)
+                    }
+                    ("PATCH", "/v1/appScreenshotSets/set67/relationships/appScreenshots") => {
+                        let v: Value = serde_json::from_slice(&body).unwrap();
+                        let order: Vec<&str> = v["data"].as_array().unwrap().iter().map(|d| d["id"].as_str().unwrap()).collect();
+                        assert_eq!(order, ["sB", "APP_IPHONE_67-2.png"], "kept sB first, then the new upload");
+                        ok(json!({}))
+                    }
                     ("GET", p) if p.starts_with("/v1/apps?") => ok(json!({ "data": [{ "id": "123" }] })),
                     ("PATCH", "/v1/appStoreVersionLocalizations/vl1") => {
                         let v: Value = serde_json::from_slice(&body).unwrap();
@@ -735,6 +1034,11 @@ mod tests {
             assert!(!editable_image("android", bad), "{bad}");
         }
         assert!(!editable_image("ios", "icon"));
+        assert!(editable_image("ios", "APP_IPHONE_67.10"));
+        assert!(
+            !editable_image("ios", "APP_IPHONE_67.11")
+                && !editable_image("android", "APP_IPHONE_67.1")
+        );
     }
 
     #[test]
@@ -852,7 +1156,7 @@ mod tests {
                 "en-US",
                 "edited",
                 &fields,
-                &Map::new(),
+                &live.images,
                 None,
                 1,
             )
@@ -884,6 +1188,64 @@ mod tests {
             vec![
                 "PATCH /v1/appStoreVersionLocalizations/vl1",
                 "POST /v1/appInfoLocalizations"
+            ]
+        );
+    }
+
+    #[test]
+    fn ios_screenshots_keep_reused_upload_new_and_delete_dropped() {
+        let (base, calls, _rt) = fake();
+        let (dir, p) = asc_fixture();
+        eas(&dir.0, "ios", &p);
+        let home = tempdir::Dir::new();
+        run_with(&home.0, &base, &args(&dir.0, "ios", false, vec![])).unwrap();
+        let db = Db::open(&home.0.join("launchbay.db")).unwrap();
+        let project = dir.0.to_string_lossy();
+        let live = db.live_listing(&project, "ios", "en-US").unwrap().unwrap();
+        let a = put_blob(&home.0, b"\x89PNG\r\n\x1a\nA").unwrap();
+        let b = put_blob(&home.0, b"\x89PNG\r\n\x1a\nB").unwrap();
+        assert_eq!(live.images["APP_IPHONE_67.1"], a);
+        assert_eq!(live.images["APP_IPHONE_67.2"], b);
+        assert!(
+            !live.images.keys().any(|k| k.starts_with("APP_WATCH")),
+            "other display types are left alone"
+        );
+
+        // Drop A, keep B first, add C; start an iPad set with A.
+        let c = put_blob(&home.0, b"\x89PNG\r\n\x1a\nC").unwrap();
+        let mut images = live.images.clone();
+        images.insert("APP_IPHONE_67.1".into(), b);
+        images.insert("APP_IPHONE_67.2".into(), c);
+        images.insert("APP_IPAD_PRO_3GEN_129.1".into(), a);
+        let en = db
+            .insert_listing(
+                &project,
+                "ios",
+                "en-US",
+                "edited",
+                &live.fields,
+                &images,
+                None,
+                1,
+            )
+            .unwrap();
+        calls.lock().unwrap().clear();
+        run_with(&home.0, &base, &args(&dir.0, "ios", true, vec![en.id])).unwrap();
+        let calls = calls.lock().unwrap();
+        let writes: Vec<&String> = calls.iter().filter(|c| !c.starts_with("GET")).collect();
+        assert_eq!(
+            writes,
+            vec![
+                "POST /v1/appScreenshots",
+                "PUT /upload/APP_IPHONE_67-2.png",
+                "PATCH /v1/appScreenshots/APP_IPHONE_67-2.png",
+                "DELETE /v1/appScreenshots/sA",
+                "PATCH /v1/appScreenshotSets/set67/relationships/appScreenshots",
+                "POST /v1/appScreenshotSets",
+                "POST /v1/appScreenshots",
+                "PUT /upload/APP_IPAD_PRO_3GEN_129-1.png",
+                "PATCH /v1/appScreenshots/APP_IPAD_PRO_3GEN_129-1.png",
+                "PATCH /v1/appScreenshotSets/setpad/relationships/appScreenshots",
             ]
         );
     }

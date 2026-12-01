@@ -19,3 +19,4 @@ sha2 = "0.11"
 tungstenite = "0.29"
 tokio = { version = "1", features = ["rt-multi-thread", "macros", "net", "process", "time", "sync", "fs", "io-util"] }
 ureq = { version = "3", features = ["json"] }
+md-5 = "0.11"
