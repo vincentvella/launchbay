@@ -137,9 +137,11 @@ Pulls and pushes are jobs on the platform's submit lane, with the submit profile
 App Store version being prepared (else the live ones); Apple refuses fields locked in the current
 state, such as the description of a version that's already out, and the job fails with its message.
 Missing locales are created. The App Store icon comes from the build, so it's shown, not pushed. On
-Google Play a push is one edit: the listing text, then the icon and feature graphic that changed,
-then a commit; a failed step deletes the edit. Play release notes and screenshots aren't covered
-yet.
+Google Play a push is one edit: the listing text, then each image that changed (icon, feature
+graphic, and the phone, 7-inch and 10-inch screenshot sets, up to 8 each, replaced whole so their
+order holds), then the release notes, then a commit; a failed step deletes the edit. Release notes
+belong to the newest release on the submit profile's `track` (`internal` by default): a pull shows
+each listing locale's notes and a push rewrites the changed ones on that release.
 
 Images are stored once each, named by their sha256, in `~/.launchbay/blobs`; snapshots refer to
 them by hash.

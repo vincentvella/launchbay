@@ -720,7 +720,7 @@ fn play_promote(a: &PromoteArgs, project: &Path, p: &Value, api: &str) -> Result
     Ok(())
 }
 
-fn max_code(release: &Value) -> u64 {
+pub(crate) fn max_code(release: &Value) -> u64 {
     release["versionCodes"]
         .as_array()
         .into_iter()

@@ -5,8 +5,10 @@ import { Image, Pressable, ScrollView, Text, TextInput, View } from 'react-nativ
 import { blobUrl, importImage, listListings, queueListing, saveListing } from '../api';
 import type { Job, Listing, Platform } from '../api';
 import { describeJob } from '../format';
+import { SCREENSHOT_SETS, screenshots, withScreenshots } from '../screenshots';
 import { Button } from './Button';
 import { ProjectIcon } from './ProjectIcon';
+import { ScreenshotSet } from './ScreenshotSet';
 import { INPUT, PLACEHOLDER } from './styles';
 
 interface Field {
@@ -22,6 +24,12 @@ const FIELDS: Record<Platform, Field[]> = {
     { key: 'title', label: 'Title', limit: 30 },
     { key: 'shortDescription', label: 'Short description', limit: 80 },
     { key: 'fullDescription', label: 'Full description', limit: 4000, multiline: true },
+    {
+      key: 'releaseNotes',
+      label: "Release notes (the newest release on the submit profile's track)",
+      limit: 500,
+      multiline: true,
+    },
   ],
   ios: [
     { key: 'name', label: 'Name', limit: 30 },
@@ -179,6 +187,22 @@ export function ListingsView({ jobs, token }: Props) {
     }
   }
 
+  async function addScreenshots(set: string): Promise<void> {
+    const { canceled, paths } = await dialog.openFile({
+      filters: [{ extensions: ['png', 'jpg', 'jpeg'], name: 'Images' }],
+      multiple: true,
+      title: 'Choose screenshots',
+    });
+    if (canceled || !paths.length) {
+      return;
+    }
+    await act(async () => {
+      const added = await Promise.all(paths.map((path) => importImage(token, path)));
+      const hashes = [...screenshots(current.images, set), ...added];
+      setDraft({ ...current, images: withScreenshots(current.images, set, hashes) });
+    });
+  }
+
   function setField(key: string, value: string): void {
     setDraft({ ...current, fields: { ...current.fields, [key]: value } });
   }
@@ -302,6 +326,18 @@ export function ListingsView({ jobs, token }: Props) {
                 </View>
               );
             })}
+            {platform === 'android' &&
+              SCREENSHOT_SETS.map((set) => (
+                <ScreenshotSet
+                  hashes={screenshots(current.images, set.key)}
+                  key={set.key}
+                  label={set.label}
+                  live={live ? screenshots(live.images, set.key) : null}
+                  onAdd={() => addScreenshots(set.key)}
+                  onChange={(hashes) => setDraft({ ...current, images: withScreenshots(current.images, set.key, hashes) })}
+                  token={token}
+                />
+              ))}
             {FIELDS[platform].map((f) => {
               const value = current.fields[f.key] ?? '';
               const was = live?.fields[f.key] ?? '';
