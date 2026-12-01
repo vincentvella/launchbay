@@ -144,7 +144,11 @@ Pulls and pushes are jobs on the platform's submit lane, with the submit profile
 (`production` by default). On iOS a push writes only the fields that changed, to the app info and
 App Store version being prepared (else the live ones); Apple refuses fields locked in the current
 state, such as the description of a version that's already out, and the job fails with its message.
-Missing locales are created. The App Store icon comes from the build, so it's shown, not pushed. On
+Missing locales are created. Screenshots are the version's iPhone 6.9", iPhone 6.5" and iPad 13"
+sets (up to 10 each; other display types are left alone): a push keeps the screenshots the store
+already has, uploads new ones, deletes removed ones and puts the set in the new order, and refuses
+if the store's set changed since the last pull. The App Store icon comes from the build, so it's
+shown, not pushed. On
 Google Play a push is one edit: the listing text, then each image that changed (icon, feature
 graphic, and the phone, 7-inch and 10-inch screenshot sets, up to 8 each, replaced whole so their
 order holds), then the release notes, then a commit; a failed step deletes the edit. Release notes

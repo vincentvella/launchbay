@@ -5,7 +5,7 @@ import { Image, Pressable, ScrollView, Text, TextInput, View } from 'react-nativ
 import { blobUrl, importImage, listListings, queueListing, saveListing } from '../api';
 import type { Job, Listing, Platform } from '../api';
 import { describeJob } from '../format';
-import { SCREENSHOT_SETS, screenshots, withScreenshots } from '../screenshots';
+import { MAX_SCREENSHOTS, SCREENSHOT_SETS, screenshots, withScreenshots } from '../screenshots';
 import { Button } from './Button';
 import { ProjectIcon } from './ProjectIcon';
 import { ScreenshotSet } from './ScreenshotSet';
@@ -199,7 +199,7 @@ export function ListingsView({ jobs, token }: Props) {
     await act(async () => {
       const added = await Promise.all(paths.map((path) => importImage(token, path)));
       const hashes = [...screenshots(current.images, set), ...added];
-      setDraft({ ...current, images: withScreenshots(current.images, set, hashes) });
+      setDraft({ ...current, images: withScreenshots(current.images, set, hashes, MAX_SCREENSHOTS[platform]) });
     });
   }
 
@@ -326,18 +326,20 @@ export function ListingsView({ jobs, token }: Props) {
                 </View>
               );
             })}
-            {platform === 'android' &&
-              SCREENSHOT_SETS.map((set) => (
-                <ScreenshotSet
-                  hashes={screenshots(current.images, set.key)}
-                  key={set.key}
-                  label={set.label}
-                  live={live ? screenshots(live.images, set.key) : null}
-                  onAdd={() => addScreenshots(set.key)}
-                  onChange={(hashes) => setDraft({ ...current, images: withScreenshots(current.images, set.key, hashes) })}
-                  token={token}
-                />
-              ))}
+            {SCREENSHOT_SETS[platform].map((set) => (
+              <ScreenshotSet
+                hashes={screenshots(current.images, set.key)}
+                key={set.key}
+                label={set.label}
+                live={live ? screenshots(live.images, set.key) : null}
+                max={MAX_SCREENSHOTS[platform]}
+                onAdd={() => addScreenshots(set.key)}
+                onChange={(hashes) =>
+                  setDraft({ ...current, images: withScreenshots(current.images, set.key, hashes, MAX_SCREENSHOTS[platform]) })
+                }
+                token={token}
+              />
+            ))}
             {FIELDS[platform].map((f) => {
               const value = current.fields[f.key] ?? '';
               const was = live?.fields[f.key] ?? '';

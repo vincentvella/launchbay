@@ -1,7 +1,7 @@
 import { Image, Text, View } from 'react-native';
 
 import { blobUrl } from '../api';
-import { MAX_SCREENSHOTS, moveScreenshot } from '../screenshots';
+import { moveScreenshot } from '../screenshots';
 import { Button } from './Button';
 
 interface Props {
@@ -9,22 +9,23 @@ interface Props {
   live: string[] | null;
   hashes: string[];
   label: string;
+  max: number;
   onAdd: () => void;
   onChange: (hashes: string[]) => void;
   token: string;
 }
 
 /** One Play screenshot set: thumbnails in store order, each movable and removable. */
-export function ScreenshotSet({ hashes, label, live, onAdd, onChange, token }: Props) {
+export function ScreenshotSet({ hashes, label, live, max, onAdd, onChange, token }: Props) {
   const changed = live !== null && live.join() !== hashes.join();
   return (
     <View className="gap-2">
       <View className="flex-row items-center gap-2">
         <Text className="text-stone-700 dark:text-stone-300">
-          {label} ({hashes.length} / {MAX_SCREENSHOTS})
+          {label} ({hashes.length} / {max})
         </Text>
         {changed && <Text className="text-blue-600 dark:text-blue-400">changed</Text>}
-        <Button disabled={hashes.length >= MAX_SCREENSHOTS} label="Add…" onPress={onAdd} />
+        <Button disabled={hashes.length >= max} label="Add…" onPress={onAdd} />
       </View>
       {!!hashes.length && (
         <View className="flex-row flex-wrap gap-3">
