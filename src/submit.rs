@@ -1264,6 +1264,8 @@ pub(crate) mod tests {
         assert_eq!(asc_latest(&dir.0, &p, &base).unwrap(), 12);
     }
 
+    // Reads the .ipa with plutil, which only macOS has (as it has altool, which uploads it).
+    #[cfg(target_os = "macos")]
     #[test]
     fn testflight_notes_find_the_uploaded_build_and_add_the_locale() {
         let (base, calls, _rt) = fake_play(false);
