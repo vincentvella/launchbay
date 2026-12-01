@@ -129,6 +129,12 @@ enum Cmd {
         /// The app's directory, for eas.json and relative key paths (defaults to the build job's, or the current one)
         #[arg(long)]
         project: Option<PathBuf>,
+        /// Release notes: on the new Play release, or TestFlight's What to Test for the build
+        #[arg(long)]
+        notes: Option<String>,
+        /// The language of --notes
+        #[arg(long, default_value = "en-US")]
+        notes_language: String,
         /// When to start; same forms as `add --at`
         #[arg(long)]
         at: Option<String>,
@@ -187,6 +193,10 @@ enum Cmd {
         profile: String,
         #[arg(long)]
         project: PathBuf,
+        #[arg(long)]
+        notes: Option<String>,
+        #[arg(long, default_value = "en-US")]
+        notes_language: String,
     },
     /// List recent jobs
     Ls {
@@ -304,6 +314,8 @@ fn main() -> Result<()> {
             path,
             profile,
             project,
+            notes,
+            notes_language,
             at,
         } => {
             // A build job knows its project; a bare file is relative to where you are.
@@ -313,7 +325,10 @@ fn main() -> Result<()> {
                 (None, None) => None,
             };
             let path = path.map(fs::canonicalize).transpose()?;
-            let body = serde_json::json!({ "job": job, "path": path, "profile": profile, "project": project, "at": at });
+            let body = serde_json::json!({
+                "job": job, "path": path, "profile": profile, "project": project, "at": at,
+                "notes": notes, "notes_language": notes_language,
+            });
             let j: Job = serde_json::from_str(&api(port, "POST", "/submits", Some(body))?)?;
             println!("queued submit job {} ({})", j.id, display_cmd(&j.cmd));
             Ok(())
@@ -346,10 +361,13 @@ fn main() -> Result<()> {
             path,
             profile,
             project,
+            notes,
+            notes_language,
         } => submit::run(submit::SubmitArgs {
             path,
             profile,
             project,
+            notes: notes.map(|text| (notes_language, text)),
         }),
         Cmd::Ls { limit, json } => {
             let text = api(port, "GET", &format!("/jobs?limit={limit}"), None)?;

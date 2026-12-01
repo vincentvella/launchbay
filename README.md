@@ -77,7 +77,13 @@ and the project's own number is used.
 launchbay build --platform all --submit               # each build queues its upload when it succeeds
 launchbay submit --job 12                             # upload a finished build job's artifact
 launchbay submit --path app-release.aab --at 09:00    # scheduled upload of a file
+launchbay submit --job 12 --notes "Fixes pairing"     # with release notes (--notes-language, default en-US)
 ```
+
+`--notes` (or the notes box behind the app's Submit to store button) goes on the new Play release
+as its release notes, or, for an `.ipa`, on the uploaded build's TestFlight What to Test. The
+TestFlight step runs after the upload, so if it fails (say, the API key lacks the role) the job
+still succeeds and its log says why. The App Store's What's New is edited in the listings tab.
 
 The store comes from the file: `.ipa` goes to App Store Connect, `.aab`/`.apk` to Google Play.
 Uploads run on their own lanes (`ios-submit`, `android-submit`), so they don't hold up builds.

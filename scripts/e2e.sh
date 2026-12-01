@@ -103,8 +103,14 @@ U=$(lb submit --path "$T/App.ipa" --project "$T" | awk '{print $4}')
 wait_status "$U" failed
 [ "$(field "$U" lane)" = ios-submit ] || fail "ipa should go to the ios-submit lane"
 lb logs "$U" | grep -q LAUNCHBAY_ASC_KEY_ID || fail "missing-credential message"
+out=$(lb submit --path "$T/App.ipa" --project "$T" --notes hi --notes-language 'en US' 2>&1 || true)
+grep -q "not a language code" <<<"$out" || fail "bad notes language: $out"
+N=$(lb submit --path "$T/App.ipa" --project "$T" --notes "Try pairing" --notes-language de-DE --at +1d | awk '{print $4}')
+[ "$(lb ls --json | jq -r ".[] | select(.id == $N) | .cmd | index(\"--notes\") as \$i | .[\$i+1] + \"|\" + .[\$i+3]")" = "Try pairing|de-DE" ] \
+  || fail "submit notes not passed through"
+lb cancel "$N" >/dev/null
 rm -rf "$T"
-ok "submit routes by extension, rejects simulator builds, explains missing credentials"
+ok "submit routes by extension, rejects simulator builds, explains missing credentials, passes notes"
 
 # /builds validates up front and queues one job per platform lane (these fail fast: not a git repo).
 P=$(mktemp -d); echo '{"build":{"production":{}}}' >"$P/eas.json"

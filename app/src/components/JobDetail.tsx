@@ -1,7 +1,7 @@
 import { useState } from 'react';
 import { Text, View } from 'react-native';
 
-import { cancelJob, queueSubmit, retryJob } from '../api';
+import { cancelJob, retryJob } from '../api';
 import type { Job } from '../api';
 import { describeJob, describeWhen, isSubmittable } from '../format';
 import { STATUS_TEXT } from '../status';
@@ -12,6 +12,7 @@ import { canPromote } from '../promote';
 import { PromoteForm } from './PromoteForm';
 import { ProjectIcon } from './ProjectIcon';
 import { StatusDot } from './StatusDot';
+import { SubmitForm } from './SubmitForm';
 
 interface Props {
   job: Job;
@@ -28,6 +29,7 @@ export function JobDetail({ job, now, onSelect, token }: Props) {
   const log = useLog(token, job.id);
   const [error, setError] = useState<string | null>(null);
   const [promoting, setPromoting] = useState(false);
+  const [submitting, setSubmitting] = useState(false);
   const active = job.status === 'queued' || job.status === 'running';
   const when = describeWhen(job, now);
 
@@ -64,7 +66,11 @@ export function JobDetail({ job, now, onSelect, token }: Props) {
             <Button label={promoting ? 'Close' : 'Promote…'} onPress={() => setPromoting((p) => !p)} />
           )}
           {isSubmittable(job) && (
-            <Button label="Submit to store" onPress={() => act(() => queueSubmit(token, job.id), true)} primary />
+            <Button
+              label={submitting ? 'Close' : 'Submit to store…'}
+              onPress={() => setSubmitting((s) => !s)}
+              primary={!submitting}
+            />
           )}
         </View>
       </View>
@@ -82,6 +88,16 @@ export function JobDetail({ job, now, onSelect, token }: Props) {
         </Text>
       )}
       {error && <Text className="text-orange-700 dark:text-orange-400">{error}</Text>}
+      {submitting && isSubmittable(job) && (
+        <SubmitForm
+          job={job}
+          onQueued={(queued) => {
+            setSubmitting(false);
+            onSelect(queued.id);
+          }}
+          token={token}
+        />
+      )}
       {promoting && canPromote(job) && (
         <PromoteForm
           job={job}

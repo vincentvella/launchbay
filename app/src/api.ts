@@ -60,8 +60,8 @@ export function queueBuild(token: string, build: NewBuild): Promise<Job[]> {
   return request(token, 'POST', '/builds', build);
 }
 
-export function queueSubmit(token: string, job: number): Promise<Job> {
-  return request(token, 'POST', '/submits', { job });
+export function queueSubmit(token: string, job: number, notes?: { language: string; notes: string }): Promise<Job> {
+  return request(token, 'POST', '/submits', { job, notes: notes?.notes, notes_language: notes?.language });
 }
 
 export type Platform = 'android' | 'ios';

@@ -13,6 +13,8 @@ pub struct SubmitArgs {
     pub path: PathBuf,
     pub profile: String,
     pub project: PathBuf,
+    /// (language, text): on the new Play release, or the build's TestFlight What to Test.
+    pub notes: Option<(String, String)>,
 }
 
 /// Which store an artifact goes to, from its extension.
@@ -34,7 +36,16 @@ pub fn platform_of(path: &Path) -> Result<&'static str> {
 pub fn run(a: SubmitArgs) -> Result<()> {
     let profile = crate::build::load_section(&a.project, "submit", &a.profile)?;
     match platform_of(&a.path)? {
-        "ios" => ios(&a, &profile["ios"]),
+        "ios" => {
+            ios(&a, &profile["ios"])?;
+            if let Some((lang, text)) = &a.notes {
+                // The upload is done, so a failure here mustn't fail the job (a retry would re-upload).
+                if let Err(e) = testflight_notes(&a, &profile["ios"], ASC_API, lang, text) {
+                    println!("warning: uploaded, but couldn't set What to Test: {e:#}");
+                }
+            }
+            Ok(())
+        }
         _ => android(&a, &profile["android"], PLAY_API),
     }
 }
@@ -84,6 +95,81 @@ fn ios(a: &SubmitArgs, p: &Value) -> Result<()> {
         bail!("altool upload failed ({status})");
     }
     println!("\n==> Uploaded; the build is processed and on TestFlight");
+    Ok(())
+}
+
+/// CFBundleVersion and CFBundleShortVersionString of the app inside an .ipa.
+fn ipa_versions(ipa: &Path) -> Result<(String, String)> {
+    let plist = Command::new("sh")
+        .arg("-c")
+        .arg("unzip -p \"$0\" 'Payload/*.app/Info.plist' | plutil -convert json -o - -")
+        .arg(ipa)
+        .output()?;
+    let info: Value = serde_json::from_slice(&plist.stdout)
+        .with_context(|| format!("reading Info.plist from {}", ipa.display()))?;
+    let get = |k: &str| {
+        info[k]
+            .as_str()
+            .map(String::from)
+            .with_context(|| format!("no {k} in the app's Info.plist"))
+    };
+    Ok((get("CFBundleVersion")?, get("CFBundleShortVersionString")?))
+}
+
+/// Sets What to Test on the uploaded build for one language, creating the localization if needed.
+fn testflight_notes(a: &SubmitArgs, p: &Value, api: &str, lang: &str, text: &str) -> Result<()> {
+    let (build_number, version) = ipa_versions(&a.path)?;
+    let asc = Asc::connect(&a.project, p, api)?;
+    let query = format!(
+        "/v1/builds?filter%5Bapp%5D={}&filter%5Bversion%5D={build_number}&filter%5BpreReleaseVersion.version%5D={version}&limit=1",
+        asc.app
+    );
+    // altool --wait returns once Apple has the build, but the API can lag behind a little.
+    let mut build = None;
+    for attempt in 0..10 {
+        let found = asc.get(&query, "looking up the uploaded build")?;
+        if let Some(id) = found["data"][0]["id"].as_str() {
+            build = Some(id.to_string());
+            break;
+        }
+        if attempt < 9 {
+            std::thread::sleep(std::time::Duration::from_secs(if cfg!(test) {
+                0
+            } else {
+                30
+            }));
+        }
+    }
+    let build = build.with_context(|| {
+        format!("build {version} ({build_number}) isn't on App Store Connect yet")
+    })?;
+    println!("==> What to Test ({lang}) for build {version} ({build_number})");
+    let locs = asc.get(
+        &format!("/v1/builds/{build}/betaBuildLocalizations"),
+        "reading the build's localizations",
+    )?;
+    let existing = locs["data"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .find(|l| l["attributes"]["locale"] == lang)
+        .and_then(|l| l["id"].as_str());
+    match existing {
+        Some(id) => asc.patch(
+            &format!("/v1/betaBuildLocalizations/{id}"),
+            json!({ "data": { "type": "betaBuildLocalizations", "id": id, "attributes": { "whatsNew": text } } }),
+            "setting What to Test",
+        )?,
+        None => asc.post(
+            "/v1/betaBuildLocalizations",
+            json!({ "data": {
+                "type": "betaBuildLocalizations",
+                "attributes": { "locale": lang, "whatsNew": text },
+                "relationships": { "build": { "data": { "type": "builds", "id": build } } },
+            } }),
+            "setting What to Test",
+        )?,
+    };
     Ok(())
 }
 
@@ -547,6 +633,10 @@ fn android(a: &SubmitArgs, p: &Value, api: &str) -> Result<()> {
 
         println!("==> Releasing version code {version_code} to track {track:?} ({status})");
         let mut release = json!({ "versionCodes": [version_code.to_string()], "status": status });
+        if let Some((lang, text)) = &a.notes {
+            println!("==> Release notes ({lang})");
+            release["releaseNotes"] = json!([{ "language": lang, "text": text }]);
+        }
         if let Some(f) = rollout {
             release["userFraction"] = json!(f);
         }
@@ -862,6 +952,10 @@ pub(crate) mod tests {
                         assert_eq!(v["releases"][0]["versionCodes"][0], "42");
                         assert_eq!(v["releases"][0]["status"], "inProgress");
                         assert_eq!(v["releases"][0]["userFraction"], 0.1);
+                        assert_eq!(
+                            v["releases"][0]["releaseNotes"],
+                            json!([{ "language": "en-US", "text": "Fixes" }])
+                        );
                         if fail_track {
                             return reply(StatusCode::BAD_REQUEST, json!({ "error": "nope" }));
                         }
@@ -945,6 +1039,19 @@ pub(crate) mod tests {
                     ("GET", p) if p.starts_with("/v1/apps?filter%5BbundleId%5D=com.example.app") => {
                         reply(StatusCode::OK, json!({ "data": [{ "id": "123" }] }))
                     }
+                    ("GET", p) if p.starts_with("/v1/builds?filter%5Bapp%5D=123&filter%5Bversion%5D=12&filter%5BpreReleaseVersion.version%5D=1.2.0") => {
+                        reply(StatusCode::OK, json!({ "data": [{ "id": "b12" }] }))
+                    }
+                    ("GET", "/v1/builds/b12/betaBuildLocalizations") => reply(
+                        StatusCode::OK,
+                        json!({ "data": [{ "id": "bl-de", "attributes": { "locale": "de-DE" } }] }),
+                    ),
+                    ("POST", "/v1/betaBuildLocalizations") => {
+                        let v: Value = serde_json::from_slice(&body).unwrap();
+                        assert_eq!(v["data"]["attributes"], json!({ "locale": "en-US", "whatsNew": "Try pairing" }));
+                        assert_eq!(v["data"]["relationships"]["build"]["data"]["id"], "b12");
+                        reply(StatusCode::CREATED, v)
+                    }
                     ("GET", p) if p.starts_with("/v1/builds?filter%5Bapp%5D=123&") => reply(
                         StatusCode::OK,
                         json!({ "data": [
@@ -998,6 +1105,7 @@ pub(crate) mod tests {
             path: dir.0.join("app-release.aab"),
             profile: "production".into(),
             project: dir.0.clone(),
+            notes: Some(("en-US".into(), "Fixes".into())),
         };
         let profile = json!({ "serviceAccountKeyPath": "sa.json", "track": "beta", "rollout": 0.1, "changesNotSentForReview": true });
         (dir, args, profile)
@@ -1154,6 +1262,36 @@ pub(crate) mod tests {
         let (base, _calls, _rt) = fake_play(false);
         let (dir, p) = asc_fixture();
         assert_eq!(asc_latest(&dir.0, &p, &base).unwrap(), 12);
+    }
+
+    #[test]
+    fn testflight_notes_find_the_uploaded_build_and_add_the_locale() {
+        let (base, calls, _rt) = fake_play(false);
+        let (dir, p) = asc_fixture();
+        let app = dir.0.join("Payload/App.app");
+        fs::create_dir_all(&app).unwrap();
+        fs::write(
+            app.join("Info.plist"),
+            r#"<?xml version="1.0" encoding="UTF-8"?><plist version="1.0"><dict>
+            <key>CFBundleVersion</key><string>12</string>
+            <key>CFBundleShortVersionString</key><string>1.2.0</string></dict></plist>"#,
+        )
+        .unwrap();
+        let zipped = Command::new("zip")
+            .args(["-qr", "App.ipa", "Payload"])
+            .current_dir(&dir.0)
+            .status()
+            .unwrap();
+        assert!(zipped.success());
+        let a = SubmitArgs {
+            path: dir.0.join("App.ipa"),
+            profile: "production".into(),
+            project: dir.0.clone(),
+            notes: None,
+        };
+        testflight_notes(&a, &p, &base, "en-US", "Try pairing").unwrap();
+        let calls = calls.lock().unwrap();
+        assert_eq!(calls.last().unwrap(), "POST /v1/betaBuildLocalizations");
     }
 
     #[test]
