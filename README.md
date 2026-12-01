@@ -32,11 +32,16 @@ Each build job:
    copied; put build env in the eas.json profile.
 2. Installs dependencies from the lockfile (bun, pnpm, yarn or npm, frozen).
 3. Runs `expo prebuild` unless the native folder is committed (a bare project), same rule as EAS.
-4. iOS: `xcodebuild archive` + `-exportArchive` with manual signing, or a simulator build. Every
-   app and extension target gets the installed App Store profile for its bundle id (ad hoc for
-   `distribution: internal`) and that profile's certificate from the login keychain, the same
-   material `appsign install` puts on the Mac. Launchbay never lets Xcode create certificates or
-   profiles: Apple caps Distribution certificates per account. The team is
+4. iOS: `xcodebuild archive` + `-exportArchive`, or a simulator build. Every app and extension
+   target gets an installed profile for its bundle id and that profile's certificate from the
+   login keychain, the same material `appsign install` puts on the Mac. The profile kind follows
+   the eas.json profile: App Store by default, ad hoc for `distribution: internal`, development for
+   `distribution: internal` with `developmentClient: true` (EAS uses ad hoc there; Xcode's
+   development profiles, wildcard ones included, are what most Macs have), and enterprise for
+   `ios.enterpriseProvisioning: "universal"`. Xcode-managed profiles (Xcode's team profiles) are
+   used with automatic signing, others with manual signing. Launchbay never lets Xcode create
+   certificates or profiles (no `-allowProvisioningUpdates`): Apple caps Distribution certificates
+   per account. The team is
    `LAUNCHBAY_APPLE_TEAM_ID`, else `appleTeamId` from eas.json's submit profiles, else the team
    on the keychain's distribution certificate.
    Android: `gradlew :app:bundleRelease` (or `assembleRelease` for `--apk`), signed with the upload
@@ -55,8 +60,8 @@ so overlapping builds don't mix), prints them at the end of the log, and the His
 latest hit rate per kind.
 Dependencies come from the package manager's own global cache.
 
-From an eas.json profile it reads `extends`, `env`, `distribution` (`internal` exports for release
-testing), `autoIncrement`, `ios.simulator`, `ios.buildConfiguration`, `ios.scheme`,
+From an eas.json profile it reads `extends`, `env`, `distribution`, `developmentClient` and
+`ios.enterpriseProvisioning` (which pick the export method, above), `autoIncrement`, `ios.simulator`, `ios.buildConfiguration`, `ios.scheme`,
 `android.buildType` and `android.gradleCommand`. Everything else is ignored for now. Builds run
 with `EXPO_RELEASE=1`, so an app config can leave dev-only plugins out.
 

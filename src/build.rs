@@ -28,7 +28,42 @@ pub struct Profile {
     pub scheme: Option<String>,
     pub apk: bool,
     pub gradle_command: Option<String>,
-    pub internal: bool,
+    pub ios_export: IosExport,
+}
+
+/// How a device build is signed and exported, from eas.json: `ios.enterpriseProvisioning:
+/// "universal"` is in-house, `distribution: "internal"` is ad hoc, or development with
+/// `developmentClient` (EAS signs those ad hoc too, but Xcode's development profiles are what most
+/// Macs have), and anything else is the App Store.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub enum IosExport {
+    #[default]
+    AppStore,
+    AdHoc,
+    Development,
+    Enterprise,
+}
+
+impl IosExport {
+    /// The profile kind ios_signing.rb looks for.
+    fn kind(self) -> &'static str {
+        match self {
+            Self::AppStore => "app-store",
+            Self::AdHoc => "ad-hoc",
+            Self::Development => "development",
+            Self::Enterprise => "enterprise",
+        }
+    }
+
+    /// xcodebuild -exportArchive's method (Xcode 15.3+ names).
+    fn method(self) -> &'static str {
+        match self {
+            Self::AppStore => "app-store-connect",
+            Self::AdHoc => "release-testing",
+            Self::Development => "debugging",
+            Self::Enterprise => "enterprise",
+        }
+    }
 }
 
 /// Reads build profile `name` from the project's eas.json, following `extends`.
@@ -61,6 +96,17 @@ fn profile_from(p: &Value) -> Result<Profile> {
         env.insert(k.clone(), v.to_string());
     }
     let s = |v: &Value| v.as_str().map(String::from);
+    let internal = p["distribution"].as_str() == Some("internal");
+    let dev_client = p["developmentClient"].as_bool().unwrap_or(false);
+    let ios_export = if p["ios"]["enterpriseProvisioning"].as_str() == Some("universal") {
+        IosExport::Enterprise
+    } else if internal && dev_client {
+        IosExport::Development
+    } else if internal {
+        IosExport::AdHoc
+    } else {
+        IosExport::AppStore
+    };
     Ok(Profile {
         env,
         simulator: p["ios"]["simulator"].as_bool().unwrap_or(false),
@@ -68,7 +114,7 @@ fn profile_from(p: &Value) -> Result<Profile> {
         scheme: s(&p["ios"]["scheme"]),
         apk: p["android"]["buildType"].as_str() == Some("apk"),
         gradle_command: s(&p["android"]["gradleCommand"]),
-        internal: p["distribution"].as_str() == Some("internal"),
+        ios_export,
     })
 }
 
@@ -339,7 +385,7 @@ fn build_ios(
         )?;
     }
     let xcodeproj = find_ext(&ios, "xcodeproj")?.context("no .xcodeproj in ios/")?;
-    let kind = if p.internal { "ad-hoc" } else { "app-store" };
+    let kind = p.ios_export.kind();
     step(&format!(
         "Signing every target with an installed {kind} profile"
     ));
@@ -368,17 +414,7 @@ fn build_ios(
 
     step("xcodebuild -exportArchive");
     let plist = build.join("ExportOptions.plist");
-    fs::write(
-        &plist,
-        export_options(
-            if p.internal {
-                "release-testing"
-            } else {
-                "app-store-connect"
-            },
-            &signing,
-        )?,
-    )?;
+    fs::write(&plist, export_options(p.ios_export.method(), &signing)?)?;
     let export = build.join("export");
     sh(
         [
@@ -402,13 +438,30 @@ fn build_ios(
     Ok(dest)
 }
 
-/// Manual-signing export options naming the profile the signing script chose for each bundle id.
+/// Export options from the signing script's choice: manual signing names the profile for each
+/// bundle id; automatic (Xcode-managed profiles) lets Xcode find the installed ones.
 fn export_options(method: &str, signing: &Value) -> Result<String> {
     let field = |k: &str| {
         signing[k]
             .as_str()
             .with_context(|| format!("signing script gave no {k}"))
     };
+    if signing["style"].as_str() == Some("automatic") {
+        return Ok(format!(
+            r#"<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+  <key>method</key><string>{method}</string>
+  <key>signingStyle</key><string>automatic</string>
+  <key>teamID</key><string>{team}</string>
+  <key>manageAppVersionAndBuildNumber</key><false/>
+</dict>
+</plist>
+"#,
+            team = field("team")?,
+        ));
+    }
     let mut profiles = String::new();
     for (bundle, uuid) in signing["profiles"].as_object().into_iter().flatten() {
         let uuid = uuid.as_str().context("profile UUID is not a string")?;
@@ -877,6 +930,36 @@ mod tests {
     use serde_json::json;
 
     #[test]
+    fn export_method_follows_distribution() {
+        let export = |p: Value| profile_from(&p).unwrap().ios_export;
+        assert_eq!(export(json!({})), IosExport::AppStore);
+        assert_eq!(
+            export(json!({ "distribution": "store" })),
+            IosExport::AppStore
+        );
+        assert_eq!(
+            export(json!({ "distribution": "internal" })),
+            IosExport::AdHoc
+        );
+        assert_eq!(
+            export(json!({ "distribution": "internal", "developmentClient": true })),
+            IosExport::Development
+        );
+        assert_eq!(
+            export(
+                json!({ "distribution": "internal", "ios": { "enterpriseProvisioning": "universal" } })
+            ),
+            IosExport::Enterprise
+        );
+        assert_eq!(
+            export(
+                json!({ "distribution": "internal", "ios": { "enterpriseProvisioning": "adhoc" } })
+            ),
+            IosExport::AdHoc
+        );
+    }
+
+    #[test]
     fn profiles_follow_extends() {
         let build = json!({
             "base": { "env": { "A": "1", "B": "base" }, "android": { "buildType": "apk" } },
@@ -887,7 +970,8 @@ mod tests {
         let p = profile_from(&resolve(&build, "preview", 0).unwrap()).unwrap();
         assert_eq!(p.env["A"], "1");
         assert_eq!(p.env["B"], "preview");
-        assert!(p.apk && p.simulator && p.internal);
+        assert!(p.apk && p.simulator);
+        assert_eq!(p.ios_export, IosExport::AdHoc);
         assert!(
             resolve(&build, "missing", 0)
                 .unwrap_err()
@@ -999,5 +1083,13 @@ mod tests {
             assert!(plist.contains(want), "missing {want} in {plist}");
         }
         assert!(export_options("app-store-connect", &json!({})).is_err());
+
+        let auto = json!({ "team": "ABCDE12345", "style": "automatic", "profiles": {} });
+        let plist = export_options("debugging", &auto).unwrap();
+        assert!(
+            plist.contains("<string>debugging</string>")
+                && plist.contains("<string>automatic</string>")
+        );
+        assert!(!plist.contains("provisioningProfiles"));
     }
 }
