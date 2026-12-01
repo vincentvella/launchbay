@@ -162,7 +162,7 @@ pub fn run(a: BuildArgs) -> Result<PathBuf> {
     profile.apk |= a.apk;
     let build_number =
         if auto_increment(&raw, &a.platform) && !profile.simulator && a.platform != "web" {
-            next_build_number(&a)
+            Some(next_build_number(&a)?)
         } else {
             None
         };
@@ -299,19 +299,48 @@ fn auto_increment(raw: &Value, platform: &str) -> bool {
 
 /// One past the store's latest build number. EAS keeps this counter on its servers; asking the
 /// store instead needs no account and can't fall behind builds made elsewhere.
-fn next_build_number(a: &BuildArgs) -> Option<u64> {
+/// Fails the build when the store can't say: guessing the project's own number meant minutes of
+/// building for an upload the store then rejected as a duplicate.
+fn next_build_number(a: &BuildArgs) -> Result<u64> {
     step("Reading the latest build number from the store (autoIncrement)");
-    match crate::submit::latest_build_number(&a.project, &a.profile, &a.platform) {
-        Ok(n) => {
-            println!("store has {n}; building {}", n + 1);
-            Some(n + 1)
-        }
-        Err(e) => {
-            println!(
-                "warning: couldn't read it ({e:#}), so the project's own build number is used and \
-                 the store may reject the upload as a duplicate"
-            );
-            None
+    let n = retry_transient(&[5, 15, 45], || {
+        crate::submit::latest_build_number(&a.project, &a.profile, &a.platform)
+    })
+    .context(
+        "couldn't read the latest build number from the store; fix the error above, or turn off \
+         autoIncrement in eas.json to build with the project's own number",
+    )?;
+    println!("store has {n}; building {}", n + 1);
+    Ok(n + 1)
+}
+
+/// A store hiccup worth waiting out: a 5xx, a 429, or a request that never got an answer.
+fn transient(e: &anyhow::Error) -> bool {
+    let text = format!("{e:#}");
+    text.contains("request failed")
+        || text.contains("HTTP 429")
+        || ["HTTP 500", "HTTP 502", "HTTP 503", "HTTP 504"]
+            .iter()
+            .any(|code| text.contains(code))
+}
+
+/// Runs `f`, and again after each delay (seconds) while it fails transiently.
+fn retry_transient<T>(delays: &[u64], mut f: impl FnMut() -> Result<T>) -> Result<T> {
+    let mut delays = delays.iter();
+    loop {
+        match f() {
+            Ok(v) => return Ok(v),
+            Err(e) => match delays.next() {
+                Some(&secs) if transient(&e) => {
+                    println!("{e:#}\nretrying in {secs}s");
+                    std::thread::sleep(std::time::Duration::from_secs(if cfg!(test) {
+                        0
+                    } else {
+                        secs
+                    }));
+                }
+                _ => return Err(e),
+            },
         }
     }
 }
@@ -941,6 +970,36 @@ mod tests {
         assert_eq!(ccache_counts("# link\ncalled_for_link\n"), None);
     }
     use serde_json::json;
+
+    #[test]
+    fn store_reads_retry_hiccups_and_give_up_on_real_errors() {
+        let mut calls = 0;
+        let n = retry_transient(&[1, 1, 1], || {
+            calls += 1;
+            if calls < 3 {
+                bail!("listing apks: HTTP 503 Service Unavailable: {{}}")
+            }
+            Ok(7)
+        });
+        assert_eq!((n.unwrap(), calls), (7, 3));
+
+        let mut calls = 0;
+        let r: Result<u64> = retry_transient(&[1, 1], || {
+            calls += 1;
+            bail!("listing apks: HTTP 503 Service Unavailable")
+        });
+        assert!(r.is_err() && calls == 3, "gives up after the last delay");
+
+        let mut calls = 0;
+        let r: Result<u64> = retry_transient(&[1, 1], || {
+            calls += 1;
+            bail!("set LAUNCHBAY_PLAY_SERVICE_ACCOUNT or serviceAccountKeyPath")
+        });
+        assert!(
+            r.is_err() && calls == 1,
+            "a missing credential isn't retried"
+        );
+    }
 
     #[test]
     fn development_clients_build_debug_unless_told_otherwise() {

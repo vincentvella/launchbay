@@ -68,8 +68,10 @@ itself, which is what turns its dev launcher on. Everything else is ignored for 
 with `EXPO_RELEASE=1`, so an app config can leave dev-only plugins out.
 
 With `autoIncrement`, the build number is one past the highest the store already has, read with
-the submit profile's credentials (below) before the build starts. If that fails, the log says so
-and the project's own number is used.
+the submit profile's credentials (below) before the build starts. A store hiccup (a 5xx, a 429,
+no answer) is retried after 5, 15 and 45 seconds; anything else, or a hiccup that outlasts that,
+fails the build with the store's error rather than building with a number the store would reject.
+Turn `autoIncrement` off to build with the project's own number.
 
 ## Submit
 
