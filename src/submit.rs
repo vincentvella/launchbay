@@ -887,10 +887,65 @@ pub(crate) fn read(
 }
 
 // shortcut: reads a static app.json only; app.config.js users set applicationId / ascAppId.
+/// A string from the app's Expo config, by JSON pointer under `/expo`.
 pub(crate) fn app_json(project: &Path, pointer: &str) -> Option<String> {
-    let text = fs::read_to_string(project.join("app.json")).ok()?;
-    let json: Value = serde_json::from_str(&text).ok()?;
-    json.pointer(pointer)?.as_str().map(String::from)
+    expo_config(project)?
+        .pointer(pointer)?
+        .as_str()
+        .map(String::from)
+}
+
+const DYNAMIC_CONFIGS: [&str; 4] = [
+    "app.config.ts",
+    "app.config.js",
+    "app.config.mjs",
+    "app.config.cjs",
+];
+
+/// The app's Expo config as `{"expo": ...}`: app.json as written, or, when an app.config.* file
+/// computes it, what `expo config` resolves (cached until that file or app.json changes, since
+/// it takes a second or two).
+fn expo_config(project: &Path) -> Option<Value> {
+    use std::{collections::BTreeMap, sync::Mutex, time::SystemTime};
+    /// Per project: the config files' mtimes when resolved, and the result.
+    type Resolved = (Vec<SystemTime>, Value);
+    static CACHE: Mutex<BTreeMap<PathBuf, Resolved>> = Mutex::new(BTreeMap::new());
+    let dynamic: Vec<PathBuf> = DYNAMIC_CONFIGS
+        .iter()
+        .map(|f| project.join(f))
+        .filter(|p| p.is_file())
+        .collect();
+    if dynamic.is_empty() {
+        let text = fs::read_to_string(project.join("app.json")).ok()?;
+        return serde_json::from_str(&text).ok();
+    }
+    let stamps: Vec<SystemTime> = dynamic
+        .iter()
+        .chain(std::iter::once(&project.join("app.json")))
+        .filter_map(|p| fs::metadata(p).and_then(|m| m.modified()).ok())
+        .collect();
+    if let Some((s, v)) = CACHE.lock().unwrap().get(project)
+        && *s == stamps
+    {
+        return Some(v.clone());
+    }
+    let expo = project.join("node_modules/.bin/expo");
+    let out = Command::new(&expo)
+        .args(["config", "--json", "--type", "public"])
+        .current_dir(project)
+        .env("CI", "1")
+        .stderr(std::process::Stdio::null())
+        .output()
+        .ok()?;
+    if !out.status.success() {
+        return None;
+    }
+    let v = json!({ "expo": serde_json::from_slice::<Value>(&out.stdout).ok()? });
+    CACHE
+        .lock()
+        .unwrap()
+        .insert(project.to_path_buf(), (stamps, v.clone()));
+    Some(v)
 }
 
 #[cfg(test)]

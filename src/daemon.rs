@@ -107,6 +107,7 @@ pub async fn run(
         .route("/builds", post(builds))
         .route("/submits", post(submits))
         .route("/promotes", post(promotes))
+        .route("/screenshots", post(screenshots))
         .route("/jobs/{id}/log", get(log))
         .route("/jobs/{id}/log/ws", get(log_ws))
         .route("/events", get(events_ws))
@@ -608,6 +609,74 @@ async fn promotes(State(d): State<S>, Json(p): Json<NewPromote>) -> ApiResult<Js
     )?))
 }
 
+#[derive(Deserialize)]
+struct NewScreenshots {
+    project: String,
+    /// ios, android or all
+    platform: String,
+    locale: Option<String>,
+    at: Option<String>,
+}
+
+/// Queues a screenshot job per platform on its build lane (it builds, then drives a simulator).
+/// launchbay.json and the build profile are checked here, so a typo fails now.
+async fn screenshots(
+    State(d): State<S>,
+    Json(s): Json<NewScreenshots>,
+) -> ApiResult<Json<Vec<Job>>> {
+    let project = canonical(&s.project)?;
+    let platforms: &[&str] = match s.platform.as_str() {
+        "all" => &["ios", "android"],
+        "ios" => &["ios"],
+        "android" => &["android"],
+        p => {
+            return Err(bad(format!(
+                "platform must be ios, android or all, not {p:?}"
+            )));
+        }
+    };
+    let cfg =
+        crate::screenshots::load(FsPath::new(&project), None).map_err(|e| bad(format!("{e:#}")))?;
+    let platforms: Vec<&str> = platforms
+        .iter()
+        .copied()
+        .filter(|p| !cfg.sets(p).is_empty())
+        .collect();
+    if platforms.is_empty() {
+        return Err(bad(format!(
+            "launchbay.json has no {} screenshot sets",
+            s.platform
+        )));
+    }
+    crate::build::load_profile(FsPath::new(&project), &cfg.profile)
+        .map_err(|e| bad(format!("{e:#}")))?;
+    let locale = s.locale.unwrap_or_else(|| "en-US".into());
+    if locale.is_empty()
+        || !locale
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || c == '-')
+    {
+        return Err(bad(format!("{locale:?} is not a locale")));
+    }
+    let at = parse_at(s.at.as_deref())?;
+    let exe = exe()?;
+    let mut jobs = Vec::new();
+    for p in platforms {
+        let cmd = [
+            exe.clone(),
+            "run-screenshots".into(),
+            "--platform".into(),
+            p.into(),
+            "--project".into(),
+            project.clone(),
+            "--locale".into(),
+            locale.clone(),
+        ];
+        jobs.push(insert_job(&d, p, &cmd, &project, at)?);
+    }
+    Ok(Json(jobs))
+}
+
 fn canonical(project: &str) -> ApiResult<String> {
     std::fs::canonicalize(project)
         .map(|p| p.to_string_lossy().into_owned())
@@ -814,8 +883,18 @@ struct IconQuery {
 /// The app's icon from its app.json, for showing beside its jobs.
 async fn icon(Query(q): Query<IconQuery>) -> ApiResult<Response> {
     let project = PathBuf::from(canonical(&q.project)?);
-    let missing = || (StatusCode::NOT_FOUND, "no icon in app.json".to_string());
-    let rel = crate::submit::app_json(&project, "/expo/icon").ok_or_else(missing)?;
+    let missing = || {
+        (
+            StatusCode::NOT_FOUND,
+            "no icon in the Expo config".to_string(),
+        )
+    };
+    // Resolving an app.config.ts runs `expo config`, which blocks for a moment the first time.
+    let p = project.clone();
+    let rel = tokio::task::spawn_blocking(move || crate::submit::app_json(&p, "/expo/icon"))
+        .await
+        .map_err(ise)?
+        .ok_or_else(missing)?;
     let path = std::fs::canonicalize(project.join(rel)).map_err(|_| missing())?;
     // Only files inside the project, and only images.
     if !path.starts_with(&project) {

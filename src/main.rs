@@ -3,6 +3,7 @@ mod daemon;
 mod db;
 mod listing;
 mod prune;
+mod screenshots;
 mod service;
 mod submit;
 
@@ -64,6 +65,30 @@ enum Cmd {
         /// ...but keep this many newest successful builds per project and platform, however old
         #[arg(long, default_value_t = 3)]
         keep_builds: usize,
+    },
+    /// Capture store screenshots from simulators/emulators (or the web build), per launchbay.json,
+    /// into an edited listing snapshot to review and push
+    Screenshots {
+        #[arg(long, value_parser = ["ios", "android", "all"], default_value = "all")]
+        platform: String,
+        /// The app's directory (defaults to the current one)
+        #[arg(long)]
+        project: Option<PathBuf>,
+        /// The listing locale the screenshots go to
+        #[arg(long, default_value = "en-US")]
+        locale: String,
+        /// When to start; same forms as `add --at`
+        #[arg(long)]
+        at: Option<String>,
+    },
+    #[command(hide = true)]
+    RunScreenshots {
+        #[arg(long)]
+        platform: String,
+        #[arg(long)]
+        project: PathBuf,
+        #[arg(long)]
+        locale: String,
     },
     /// Delete old jobs' artifacts and logs now (the daemon also does this every 6 hours)
     Prune {
@@ -378,6 +403,30 @@ fn main() -> Result<()> {
             }
             Ok(())
         }
+        Cmd::Screenshots {
+            platform,
+            project,
+            locale,
+            at,
+        } => {
+            let project = fs::canonicalize(project.unwrap_or(std::env::current_dir()?))?;
+            let body = serde_json::json!({ "platform": platform, "project": project, "locale": locale, "at": at });
+            let jobs: Vec<Job> =
+                serde_json::from_str(&api(port, "POST", "/screenshots", Some(body))?)?;
+            for j in jobs {
+                println!("queued job {} ({})", j.id, display_cmd(&j.cmd));
+            }
+            Ok(())
+        }
+        Cmd::RunScreenshots {
+            platform,
+            project,
+            locale,
+        } => screenshots::run(screenshots::Args {
+            platform,
+            project,
+            locale,
+        }),
         Cmd::Prune { days, keep } => {
             let body = serde_json::json!({ "days": days, "keep": keep });
             let s: serde_json::Value =
@@ -608,6 +657,9 @@ pub(crate) fn display_cmd(cmd: &[String]) -> String {
             .map(|f| f.to_string_lossy().into_owned())
             .unwrap_or_default();
         return format!("submit {file} ({})", arg("--profile"));
+    }
+    if cmd.get(1).map(String::as_str) == Some("run-screenshots") {
+        return format!("screenshots {} ({})", arg("--platform"), arg("--locale"));
     }
     if cmd.get(1).map(String::as_str) == Some("run-listing") {
         return format!(

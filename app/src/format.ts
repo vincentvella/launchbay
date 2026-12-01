@@ -23,6 +23,9 @@ export function describeJob(job: Job): string {
   if (cmd[1] === 'run-listing') {
     return `${argAfter(cmd, '--action')} ${argAfter(cmd, '--platform')} listing (${argAfter(cmd, '--profile')})`;
   }
+  if (cmd[1] === 'run-screenshots') {
+    return `screenshots ${argAfter(cmd, '--platform')} (${argAfter(cmd, '--locale')})`;
+  }
   if (cmd[1] === 'run-submit') {
     return `submit ${basename(argAfter(cmd, '--path'))} (${argAfter(cmd, '--profile')})`;
   }

@@ -318,6 +318,7 @@ fn asc_sets(asc: &Asc, loc: &str) -> Result<BTreeMap<String, (String, Vec<Value>
             continue;
         };
         if !ASC_SCREENSHOTS.contains(&kind) {
+            println!("(leaving the {kind} screenshots alone: launchbay edits {ASC_SCREENSHOTS:?})");
             continue;
         }
         let shots = asc.get(

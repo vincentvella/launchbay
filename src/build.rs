@@ -160,11 +160,12 @@ pub fn run(a: BuildArgs) -> Result<PathBuf> {
     let mut profile = profile_from(&raw)?;
     profile.simulator |= a.simulator;
     profile.apk |= a.apk;
-    let build_number = if auto_increment(&raw, &a.platform) && !profile.simulator {
-        next_build_number(&a)
-    } else {
-        None
-    };
+    let build_number =
+        if auto_increment(&raw, &a.platform) && !profile.simulator && a.platform != "web" {
+            next_build_number(&a)
+        } else {
+            None
+        };
 
     // Build from a private copy so an iOS and an Android build of the same app can run at once
     // without fighting over node_modules, and the user's tree never gets build output.
@@ -203,7 +204,8 @@ pub fn run(a: BuildArgs) -> Result<PathBuf> {
     )?
     .trim()
     .is_empty();
-    if !bare {
+    // A web export (store screenshots without a simulator) needs no native project.
+    if !bare && a.platform != "web" {
         step(&format!("expo prebuild --platform {native}"));
         let mut cmd = pm.exec("expo");
         cmd.extend(["prebuild".into(), "--platform".into(), native.into()]);
@@ -221,6 +223,15 @@ pub fn run(a: BuildArgs) -> Result<PathBuf> {
             build_ios(&app, &profile, &out, &env, bare, build_number, &team)?
         }
         "android" => build_android(&app, &a.project, &profile, &out, &env, build_number)?,
+        "web" => {
+            let dest = out.join("web");
+            step("expo export --platform web");
+            let mut cmd = pm.exec("expo");
+            cmd.extend(["export", "--platform", "web", "--output-dir"].map(String::from));
+            cmd.push(dest.display().to_string());
+            sh(cmd, &app, &env)?;
+            dest
+        }
         p => bail!("unknown platform {p:?}"),
     };
     step(&format!("artifact: {}", artifact.display()));
@@ -603,7 +614,7 @@ fn build_android(
 }
 
 /// The full path of `name` on PATH, if it's there.
-fn which(name: &str) -> Option<String> {
+pub(crate) fn which(name: &str) -> Option<String> {
     std::env::split_paths(&std::env::var_os("PATH")?)
         .map(|dir| dir.join(name))
         .find(|p| p.is_file())

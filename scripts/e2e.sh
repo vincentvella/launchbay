@@ -122,6 +122,16 @@ for id in $ids; do wait_status "$id" failed; lb logs "$id" | grep -q "git init" 
 rm -rf "$P"
 ok "builds endpoint validates profiles and queues per-platform jobs"
 
+# /screenshots checks launchbay.json up front.
+P=$(mktemp -d)
+out=$(lb screenshots --project "$P" 2>&1 || true); grep -q "launchbay.json" <<<"$out" || fail "screenshots without config: $out"
+echo '{"screenshots":{"routes":["/"],"ios":{"phoneScreenshots":"x"}}}' >"$P/launchbay.json"
+out=$(lb screenshots --project "$P" 2>&1 || true); grep -q "not a ios screenshot set" <<<"$out" || fail "screenshots bad set: $out"
+echo '{"screenshots":{"routes":["/"],"android":{"phoneScreenshots":"x"}}}' >"$P/launchbay.json"
+out=$(lb screenshots --platform ios --project "$P" 2>&1 || true); grep -q "no ios screenshot sets" <<<"$out" || fail "screenshots missing platform: $out"
+rm -rf "$P"
+ok "screenshots endpoint validates launchbay.json"
+
 # /promotes checks up front, then queues on the submit lane (fails fast: no credentials).
 P=$(mktemp -d); echo '{"submit":{"production":{}}}' >"$P/eas.json"
 out=$(lb promote --platform ios --to beta --project "$P" 2>&1 || true); grep -q "app-store" <<<"$out" || fail "ios --to beta: $out"
