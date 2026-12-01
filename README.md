@@ -62,7 +62,9 @@ Dependencies come from the package manager's own global cache.
 
 From an eas.json profile it reads `extends`, `env`, `distribution`, `developmentClient` and
 `ios.enterpriseProvisioning` (which pick the export method, above), `autoIncrement`, `ios.simulator`, `ios.buildConfiguration`, `ios.scheme`,
-`android.buildType` and `android.gradleCommand`. Everything else is ignored for now. Builds run
+`android.buildType` and `android.gradleCommand`. As on EAS, a `developmentClient` profile builds
+Debug (`ios.buildConfiguration` `Debug`, `gradleCommand` `:app:assembleDebug`) unless it sets those
+itself, which is what turns its dev launcher on. Everything else is ignored for now. Builds run
 with `EXPO_RELEASE=1`, so an app config can leave dev-only plugins out.
 
 With `autoIncrement`, the build number is one past the highest the store already has, read with

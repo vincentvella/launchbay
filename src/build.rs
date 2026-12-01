@@ -110,10 +110,12 @@ fn profile_from(p: &Value) -> Result<Profile> {
     Ok(Profile {
         env,
         simulator: p["ios"]["simulator"].as_bool().unwrap_or(false),
-        configuration: s(&p["ios"]["buildConfiguration"]),
+        // Like EAS, a development client builds Debug, which is what turns its dev launcher on.
+        configuration: s(&p["ios"]["buildConfiguration"]).or(dev_client.then(|| "Debug".into())),
         scheme: s(&p["ios"]["scheme"]),
         apk: p["android"]["buildType"].as_str() == Some("apk"),
-        gradle_command: s(&p["android"]["gradleCommand"]),
+        gradle_command: s(&p["android"]["gradleCommand"])
+            .or(dev_client.then(|| ":app:assembleDebug".into())),
         ios_export,
     })
 }
@@ -928,6 +930,23 @@ mod tests {
         assert_eq!(ccache_counts("# link\ncalled_for_link\n"), None);
     }
     use serde_json::json;
+
+    #[test]
+    fn development_clients_build_debug_unless_told_otherwise() {
+        let p = profile_from(&json!({ "developmentClient": true, "distribution": "internal" }))
+            .unwrap();
+        assert_eq!(p.configuration.as_deref(), Some("Debug"));
+        assert_eq!(p.gradle_command.as_deref(), Some(":app:assembleDebug"));
+        let p = profile_from(&json!({
+            "developmentClient": true,
+            "ios": { "buildConfiguration": "Release" },
+            "android": { "gradleCommand": ":app:assembleRelease" }
+        }))
+        .unwrap();
+        assert_eq!(p.configuration.as_deref(), Some("Release"));
+        assert_eq!(p.gradle_command.as_deref(), Some(":app:assembleRelease"));
+        assert_eq!(profile_from(&json!({})).unwrap().configuration, None);
+    }
 
     #[test]
     fn export_method_follows_distribution() {
