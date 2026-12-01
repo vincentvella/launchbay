@@ -3,7 +3,7 @@
 //! records what the store took. Images live once each in `<home>/blobs/<sha256>`.
 //! The daemon runs this as `launchbay run-listing`, like builds and submits.
 use crate::db::{Db, Listing};
-use crate::submit::{ASC_API, Asc, EDITABLE, PLAY_API, Play, agent, read};
+use crate::submit::{ASC_API, Asc, EDITABLE, PLAY_API, Play, agent, max_code, read};
 use anyhow::{Context, Result, bail};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
@@ -27,16 +27,55 @@ const VERSION_FIELDS: [&str; 6] = [
     "supportUrl",
 ];
 const PLAY_FIELDS: [&str; 3] = ["title", "shortDescription", "fullDescription"];
+/// Not on the listing but on the newest release of the submit profile's track, per language.
+const RELEASE_NOTES: &str = "releaseNotes";
 const PLAY_IMAGES: [&str; 2] = ["icon", "featureGraphic"];
+/// Up to 8 each, stored as `phoneScreenshots.1` .. `phoneScreenshots.8` in order.
+const PLAY_SCREENSHOTS: [&str; 3] = [
+    "phoneScreenshots",
+    "sevenInchScreenshots",
+    "tenInchScreenshots",
+];
+const MAX_SCREENSHOTS: usize = 8;
 
-/// The text fields and editable image types of a platform's listing. iOS has no editable images:
-/// its store icon comes from the build, so a pull records it for display only.
-pub fn schema(platform: &str) -> Option<(Vec<&'static str>, &'static [&'static str])> {
+/// The text fields of a platform's listing, or None for an unknown platform.
+pub fn fields(platform: &str) -> Option<Vec<&'static str>> {
     match platform {
-        "ios" => Some(([&INFO_FIELDS[..], &VERSION_FIELDS[..]].concat(), &[])),
-        "android" => Some((PLAY_FIELDS.to_vec(), &PLAY_IMAGES)),
+        "ios" => Some([&INFO_FIELDS[..], &VERSION_FIELDS[..]].concat()),
+        "android" => Some([&PLAY_FIELDS[..], &[RELEASE_NOTES]].concat()),
         _ => None,
     }
+}
+
+/// Whether a push can send this image key. iOS has none: its store icon comes from the build, so
+/// a pull records it for display only.
+pub fn editable_image(platform: &str, key: &str) -> bool {
+    if platform != "android" {
+        return false;
+    }
+    if PLAY_IMAGES.contains(&key) {
+        return true;
+    }
+    key.split_once('.').is_some_and(|(kind, n)| {
+        PLAY_SCREENSHOTS.contains(&kind)
+            && n.parse::<usize>()
+                .is_ok_and(|n| (1..=MAX_SCREENSHOTS).contains(&n))
+            && !n.starts_with('0')
+    })
+}
+
+/// An image key's type: `phoneScreenshots.2` is one of the `phoneScreenshots`.
+fn image_kind(key: &str) -> &str {
+    key.split_once('.').map_or(key, |(kind, _)| kind)
+}
+
+/// The hashes of each image type, in order (keys sort `.1` .. `.8`).
+fn by_kind(images: &Map) -> BTreeMap<&str, Vec<&str>> {
+    let mut out: BTreeMap<&str, Vec<&str>> = BTreeMap::new();
+    for (key, hash) in images {
+        out.entry(image_kind(key)).or_default().push(hash);
+    }
+    out
 }
 
 /// One locale as the store has it.
@@ -97,7 +136,7 @@ fn run_with(home: &Path, api: &str, a: &ListingArgs) -> Result<()> {
                 let base = |locale: &str| db.live_listing(&project, "android", locale);
                 play_push(&play, p, home, &rows, base)?;
             }
-            play_pull(&play, home)?
+            play_pull(&play, p, home)?
         }
         other => bail!("platform must be ios or android, not {other:?}"),
     };
@@ -362,24 +401,58 @@ fn ios_push(asc: &Asc, rows: &[Listing]) -> Result<()> {
 
 // ---- Google Play ----
 
-fn play_pull(play: &Play, home: &Path) -> Result<Vec<Live>> {
+/// The submit profile's track and its newest release (by version code), if it has one.
+fn newest_release(play: &Play, id: &str, p: &Value) -> Result<(String, Value, Option<usize>)> {
+    let track = p["track"].as_str().unwrap_or("internal").to_string();
+    let t = play.get(id, &format!("tracks/{track}"))?;
+    let newest = t["releases"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .enumerate()
+        .max_by_key(|(_, r)| max_code(r))
+        .map(|(i, _)| i);
+    Ok((track, t, newest))
+}
+
+fn play_pull(play: &Play, p: &Value, home: &Path) -> Result<Vec<Live>> {
     let id = play.create_edit()?;
     let result = (|| {
+        let (_, track, newest) = newest_release(play, &id, p)?;
+        let notes: Map = newest
+            .map(|i| &track["releases"][i]["releaseNotes"])
+            .and_then(Value::as_array)
+            .into_iter()
+            .flatten()
+            .filter_map(|n| Some((n["language"].as_str()?.into(), n["text"].as_str()?.into())))
+            .collect();
         let listings = play.get(&id, "listings")?;
         let mut out = Vec::new();
         for l in listings["listings"].as_array().into_iter().flatten() {
             let locale = l["language"]
                 .as_str()
                 .context("Play returned a listing without a language")?;
-            let fields = PLAY_FIELDS
+            let mut fields: Map = PLAY_FIELDS
                 .iter()
                 .filter_map(|k| Some((k.to_string(), l[k].as_str()?.to_string())))
                 .collect();
+            // shortcut: notes in a language with no listing aren't shown; add the listing first.
+            if let Some(text) = notes.get(locale) {
+                fields.insert(RELEASE_NOTES.into(), text.clone());
+            }
             let mut images = Map::new();
             for kind in PLAY_IMAGES {
                 let list = play.get(&id, &format!("listings/{locale}/{kind}"))?;
                 if let Some(url) = list["images"][0]["url"].as_str() {
                     images.insert(kind.to_string(), put_blob(home, &download(url)?)?);
+                }
+            }
+            for kind in PLAY_SCREENSHOTS {
+                let list = play.get(&id, &format!("listings/{locale}/{kind}"))?;
+                let urls = list["images"].as_array().into_iter().flatten();
+                for (n, url) in urls.filter_map(|i| i["url"].as_str()).enumerate() {
+                    let hash = put_blob(home, &download(url)?)?;
+                    images.insert(format!("{kind}.{}", n + 1), hash);
                 }
             }
             out.push(Live {
@@ -395,8 +468,9 @@ fn play_pull(play: &Play, home: &Path) -> Result<Vec<Live>> {
     result
 }
 
-/// One edit for every snapshot: the listing text, then each image that differs from the last
-/// pulled or pushed one, then a commit. A failure drops the edit, so nothing half-lands.
+/// One edit for every snapshot: the listing text, then each image type that differs from the last
+/// pulled or pushed one (a changed screenshot set is replaced whole, in order), then the release
+/// notes if any changed, then a commit. A failure drops the edit, so nothing half-lands.
 fn play_push(
     play: &Play,
     p: &Value,
@@ -417,6 +491,7 @@ fn play_push(
         read(res, what)
     };
     let result = (|| {
+        let mut notes: Vec<(&str, &str)> = Vec::new();
         for r in rows {
             let lang = &r.locale;
             let url = format!("{}/{id}/listings/{lang}", play.edits);
@@ -431,15 +506,28 @@ fn play_push(
                 Some((body.to_string().into_bytes(), "application/json")),
                 &format!("updating the {lang} listing"),
             )?;
-            let before = base(lang)?.map(|l| l.images).unwrap_or_default();
-            for (kind, hash) in &r.images {
-                if !PLAY_IMAGES.contains(&kind.as_str()) || before.get(kind) == Some(hash) {
+            let before = base(lang)?;
+            let text = r.fields.get(RELEASE_NOTES).map_or("", String::as_str);
+            let was = before
+                .as_ref()
+                .and_then(|l| l.fields.get(RELEASE_NOTES))
+                .map_or("", String::as_str);
+            if text != was {
+                notes.push((lang, text));
+            }
+            let before = before.map(|l| l.images).unwrap_or_default();
+            let (old, new) = (by_kind(&before), by_kind(&r.images));
+            for kind in PLAY_IMAGES.iter().chain(&PLAY_SCREENSHOTS) {
+                let hashes = new.get(kind).cloned().unwrap_or_default();
+                let screenshots = PLAY_SCREENSHOTS.contains(kind);
+                // The icon and feature graphic can't be removed, only replaced.
+                if old.get(kind).cloned().unwrap_or_default() == hashes
+                    || (hashes.is_empty() && !screenshots)
+                {
                     continue;
                 }
-                let path = blob_path(home, hash)
-                    .with_context(|| format!("image {hash} is not in the blob store"))?;
-                let bytes = fs::read(path)?;
                 println!("==> {lang}: {kind}");
+                // Deletes every image of the type, so a screenshot set lands in the new order.
                 send(
                     "DELETE",
                     &format!("{url}/{kind}"),
@@ -451,14 +539,47 @@ fn play_push(
                     "/upload/androidpublisher/",
                     1,
                 );
-                let kind_header = image_type(&bytes);
-                send(
-                    "POST",
-                    &upload,
-                    Some((bytes, kind_header)),
-                    &format!("uploading the {lang} {kind}"),
-                )?;
+                for hash in hashes {
+                    let path = blob_path(home, hash)
+                        .with_context(|| format!("image {hash} is not in the blob store"))?;
+                    let bytes = fs::read(path)?;
+                    let kind_header = image_type(&bytes);
+                    send(
+                        "POST",
+                        &upload,
+                        Some((bytes, kind_header)),
+                        &format!("uploading the {lang} {kind}"),
+                    )?;
+                }
             }
+        }
+        if !notes.is_empty() {
+            let (track, mut t, newest) = newest_release(play, &id, p)?;
+            let i = newest.with_context(|| {
+                format!("track {track:?} has no release to put release notes on")
+            })?;
+            let release = &mut t["releases"][i];
+            let mut all: Vec<Value> = release["releaseNotes"]
+                .as_array()
+                .cloned()
+                .unwrap_or_default();
+            for (lang, text) in &notes {
+                all.retain(|n| n["language"] != *lang);
+                if !text.is_empty() {
+                    all.push(json!({ "language": lang, "text": text }));
+                }
+            }
+            release["releaseNotes"] = json!(all);
+            println!(
+                "==> release notes for version code {} on {track}",
+                max_code(release)
+            );
+            send(
+                "PUT",
+                &format!("{}/{id}/tracks/{track}", play.edits),
+                Some((t.to_string().into_bytes(), "application/json")),
+                &format!("updating the release notes on {track}"),
+            )?;
         }
         play.commit(&id, p)
     })();
@@ -506,7 +627,31 @@ mod tests {
                         ok(json!({ "images": [{ "url": format!("{me}/img/icon.png") }] }))
                     }
                     ("GET", p) if p.ends_with("/listings/en-US/featureGraphic") => ok(json!({})),
+                    ("GET", p) if p.ends_with("/listings/en-US/phoneScreenshots") => ok(json!({ "images": [
+                        { "url": format!("{me}/img/s1.png") }, { "url": format!("{me}/img/s2.png") },
+                    ] })),
                     ("GET", "/img/icon.png") => (StatusCode::OK, PNG.to_vec()),
+                    ("GET", "/img/s1.png") => (StatusCode::OK, b"\x89PNG\r\n\x1a\ns1".to_vec()),
+                    ("GET", "/img/s2.png") => (StatusCode::OK, b"\x89PNG\r\n\x1a\ns2".to_vec()),
+                    ("GET", p) if p.ends_with("/e1/tracks/beta") => ok(json!({ "track": "beta", "releases": [
+                        { "versionCodes": ["7"], "status": "completed", "releaseNotes": [
+                            { "language": "en-US", "text": "Fixes" }, { "language": "de-DE", "text": "Korrekturen" },
+                        ] },
+                        { "versionCodes": ["6"], "status": "completed" },
+                    ] })),
+                    ("PUT", p) if p.ends_with("/e1/tracks/beta") => {
+                        let v: Value = serde_json::from_slice(&body).unwrap();
+                        assert_eq!(v["releases"][0]["releaseNotes"], json!([
+                            { "language": "de-DE", "text": "Korrekturen" },
+                            { "language": "en-US", "text": "New notes" },
+                        ]));
+                        assert_eq!(v["releases"][1], json!({ "versionCodes": ["6"], "status": "completed" }));
+                        ok(v)
+                    }
+                    ("POST", p) if p.starts_with("/upload/") && p.ends_with("/phoneScreenshots?uploadType=media") => {
+                        assert_eq!(&body[..], b"\x89PNG\r\n\x1a\ns2", "only the kept screenshot is re-sent");
+                        ok(json!({}))
+                    }
                     ("PUT", p) if p.ends_with("/e1/listings/en-US") => {
                         let v: Value = serde_json::from_slice(&body).unwrap();
                         assert_eq!(v["title"], "New title");
@@ -571,6 +716,28 @@ mod tests {
     }
 
     #[test]
+    fn screenshot_keys_are_numbered_one_to_eight() {
+        for ok in [
+            "icon",
+            "featureGraphic",
+            "phoneScreenshots.1",
+            "tenInchScreenshots.8",
+        ] {
+            assert!(editable_image("android", ok), "{ok}");
+        }
+        for bad in [
+            "phoneScreenshots",
+            "phoneScreenshots.0",
+            "phoneScreenshots.9",
+            "phoneScreenshots.01",
+            "tvBanner",
+        ] {
+            assert!(!editable_image("android", bad), "{bad}");
+        }
+        assert!(!editable_image("ios", "icon"));
+    }
+
+    #[test]
     fn blob_store_dedupes_and_validates() {
         let home = tempdir::Dir::new();
         let a = put_blob(&home.0, PNG).unwrap();
@@ -594,20 +761,32 @@ mod tests {
             .unwrap()
             .unwrap();
         assert_eq!(pulled.fields["title"], "App");
+        assert_eq!(
+            pulled.fields["releaseNotes"], "Fixes",
+            "from the newest release on the track"
+        );
         assert_eq!(pulled.images["icon"], put_blob(&home.0, PNG).unwrap());
+        let s2 = put_blob(&home.0, b"\x89PNG\r\n\x1a\ns2").unwrap();
+        assert_eq!(pulled.images["phoneScreenshots.2"], s2);
+        assert!(pulled.images.contains_key("phoneScreenshots.1"));
         assert!(
             calls.lock().unwrap().last().unwrap().starts_with("DELETE"),
             "a pull drops its edit"
         );
 
-        // Edit the title and add a feature graphic; the unchanged icon isn't re-uploaded.
+        // Edit the title and notes, add a feature graphic and a tablet screenshot, drop the first
+        // phone screenshot; the unchanged icon isn't re-uploaded.
         let mut fields = pulled.fields.clone();
         fields.insert("title".into(), "New title".into());
+        fields.insert("releaseNotes".into(), "New notes".into());
         let mut images = pulled.images.clone();
         images.insert(
             "featureGraphic".into(),
             put_blob(&home.0, b"\x89PNG\r\n\x1a\nnew").unwrap(),
         );
+        images.remove("phoneScreenshots.2");
+        images.insert("phoneScreenshots.1".into(), s2.clone());
+        images.insert("tenInchScreenshots.1".into(), s2);
         let edited = db
             .insert_listing(
                 &project, "android", "en-US", "edited", &fields, &images, None, 1,
@@ -633,6 +812,11 @@ mod tests {
                 &format!("PUT {e}/e1/listings/en-US"),
                 &format!("DELETE {e}/e1/listings/en-US/featureGraphic"),
                 &format!("POST /upload{e}/e1/listings/en-US/featureGraphic?uploadType=media"),
+                &format!("DELETE {e}/e1/listings/en-US/phoneScreenshots"),
+                &format!("POST /upload{e}/e1/listings/en-US/phoneScreenshots?uploadType=media"),
+                &format!("DELETE {e}/e1/listings/en-US/tenInchScreenshots"),
+                &format!("POST /upload{e}/e1/listings/en-US/tenInchScreenshots?uploadType=media"),
+                &format!("PUT {e}/e1/tracks/beta"),
                 &format!("POST {e}/e1:commit?changesNotSentForReview=true"),
                 // the pull that records what landed
                 &format!("POST {e}"),

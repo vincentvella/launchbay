@@ -628,7 +628,7 @@ struct NewListing {
 /// Saves an edit as a new snapshot. Only the platform's own fields and images, and only images
 /// already in the blob store, so a push can't be handed something the store would choke on.
 async fn save_listing(State(d): State<S>, Json(l): Json<NewListing>) -> ApiResult<Json<Listing>> {
-    let (fields, images) = listing::schema(&l.platform).ok_or_else(|| {
+    let fields = listing::fields(&l.platform).ok_or_else(|| {
         bad(format!(
             "platform must be ios or android, not {:?}",
             l.platform
@@ -648,7 +648,7 @@ async fn save_listing(State(d): State<S>, Json(l): Json<NewListing>) -> ApiResul
     for (kind, hash) in &l.images {
         // iOS keeps the pulled icon for display; it is never pushed.
         let shown = l.platform == "ios" && kind == "icon";
-        if !shown && !images.contains(&kind.as_str()) {
+        if !shown && !listing::editable_image(&l.platform, kind) {
             return Err(bad(format!(
                 "{} listings have no image {kind:?}",
                 l.platform
@@ -697,7 +697,7 @@ async fn push_listing(State(d): State<S>, Json(j): Json<ListingJob>) -> ApiResul
 
 /// Queues a pull or push on the platform's submit lane, so it never races an upload.
 fn listing_job(d: &S, j: ListingJob, push: bool) -> ApiResult<Json<Job>> {
-    if listing::schema(&j.platform).is_none() {
+    if listing::fields(&j.platform).is_none() {
         return Err(bad(format!(
             "platform must be ios or android, not {:?}",
             j.platform
