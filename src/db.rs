@@ -300,6 +300,18 @@ impl Db {
     }
 
     /// The newest snapshot of what the store has for a locale: the last pull or push.
+    /// Every image hash any listing snapshot uses.
+    pub fn listing_images(&self) -> Result<std::collections::HashSet<String>> {
+        let mut stmt = self.0.prepare("SELECT images FROM listings")?;
+        let mut out = std::collections::HashSet::new();
+        for images in stmt.query_map([], |r| r.get::<_, String>(0))? {
+            let images: BTreeMap<String, String> =
+                serde_json::from_str(&images?).unwrap_or_default();
+            out.extend(images.into_values());
+        }
+        Ok(out)
+    }
+
     pub fn live_listing(
         &self,
         project: &str,
