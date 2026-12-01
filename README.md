@@ -271,7 +271,10 @@ HTTP on `127.0.0.1:7717`, authenticated with `Authorization: Bearer <token>` or 
 | `POST /listings/pull` / `push` | `{project, platform, profile?, ids?, at?}` queues a pull, or a push of the edits `ids` |
 | `POST /blobs` / `POST /blobs/import` | a PNG or JPEG as the body, or `{path}` of one; returns `{hash}` |
 | `GET /blobs/{hash}` | a stored image |
-| `GET /icon?project=P` | the app's icon from its app.json |
+| `GET /icon?project=P` | the app's icon from its Expo config (app.json, or app.config.* via `expo config`) |
+| `GET /projects` | apps with jobs or listings whose folders still exist, most recently used first |
+| `POST /projects/hide` | `{project}` takes an app out of `/projects` until its next job |
+| `POST /screenshots` | `{project, platform: ios\|android\|all, locale?, at?}` queues screenshot jobs (see Store screenshots) |
 | `WS /jobs/{id}/log/ws` | `{type: "log", id, data}` from the start of the log, live while it runs, then `{type: "end", job}` and close |
 
 ## State

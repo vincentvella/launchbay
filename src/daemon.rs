@@ -112,6 +112,8 @@ pub async fn run(
         .route("/jobs/{id}/log/ws", get(log_ws))
         .route("/events", get(events_ws))
         .route("/listings", get(listings).post(save_listing))
+        .route("/projects", get(projects))
+        .route("/projects/hide", post(hide_project))
         .route("/listings/pull", post(pull_listing))
         .route("/listings/push", post(push_listing))
         .route(
@@ -413,11 +415,12 @@ async fn add(State(d): State<S>, Json(j): Json<NewJob>) -> ApiResult<Json<Job>> 
 
 /// Queues a job, tells /events subscribers and wakes the scheduler.
 fn insert_job(d: &S, lane: &str, cmd: &[String], cwd: &str, at: Option<i64>) -> ApiResult<Job> {
-    let job =
-        d.db.lock()
-            .unwrap()
-            .insert(lane, cmd, cwd, at, now())
-            .map_err(ise)?;
+    let job = {
+        let db = d.db.lock().unwrap();
+        // Using an app again brings it back to the app's picker.
+        db.set_hidden(cwd, false).map_err(ise)?;
+        db.insert(lane, cmd, cwd, at, now()).map_err(ise)?
+    };
     let _ = d.events.send(job.clone());
     d.wake.notify_one();
     Ok(job)
@@ -687,6 +690,31 @@ fn canonical(project: &str) -> ApiResult<String> {
 struct AppQuery {
     project: String,
     platform: String,
+}
+
+/// Apps with jobs or listings whose folders still exist, most recently used first, minus the ones
+/// hidden with `/projects/hide`. Jobs of a gone folder stay in the job list.
+async fn projects(State(d): State<S>) -> ApiResult<Json<Vec<String>>> {
+    let all = d.db.lock().unwrap().projects().map_err(ise)?;
+    Ok(Json(
+        all.into_iter()
+            .filter(|p| FsPath::new(p).is_dir())
+            .collect(),
+    ))
+}
+
+#[derive(Deserialize)]
+struct HideProject {
+    project: String,
+}
+
+/// Takes an app out of `/projects` until it gets a new job. Nothing else about it changes.
+async fn hide_project(State(d): State<S>, Json(h): Json<HideProject>) -> ApiResult<Json<Value>> {
+    d.db.lock()
+        .unwrap()
+        .set_hidden(&h.project, true)
+        .map_err(ise)?;
+    Ok(Json(serde_json::json!({ "hidden": h.project })))
 }
 
 /// An app's listing snapshots on one platform, newest first.

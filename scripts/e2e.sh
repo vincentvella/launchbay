@@ -124,7 +124,7 @@ ok "builds endpoint validates profiles and queues per-platform jobs"
 
 # /screenshots checks launchbay.json up front.
 P=$(mktemp -d)
-out=$(lb screenshots --project "$P" 2>&1 || true); grep -q "launchbay.json" <<<"$out" || fail "screenshots without config: $out"
+out=$(lb screenshots --project "$P" 2>&1 || true); grep -q "has no launchbay.json yet" <<<"$out" || fail "screenshots without config: $out"
 echo '{"screenshots":{"routes":["/"],"ios":{"phoneScreenshots":"x"}}}' >"$P/launchbay.json"
 out=$(lb screenshots --project "$P" 2>&1 || true); grep -q "not a ios screenshot set" <<<"$out" || fail "screenshots bad set: $out"
 echo '{"screenshots":{"routes":["/"],"android":{"phoneScreenshots":"x"}}}' >"$P/launchbay.json"

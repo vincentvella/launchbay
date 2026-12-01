@@ -1,11 +1,21 @@
 import { dialog } from 'basalt-core';
-import { useEffect, useMemo, useState } from 'react';
+import { useEffect, useState } from 'react';
 import { Image, Pressable, ScrollView, Text, TextInput, View } from 'react-native';
 
-import { blobUrl, importImage, listListings, queueListing, queueScreenshots, saveListing } from '../api';
+import {
+  blobUrl,
+  hideProject,
+  importImage,
+  listListings,
+  listProjects,
+  queueListing,
+  queueScreenshots,
+  saveListing,
+} from '../api';
 import type { Job, Listing, Platform } from '../api';
 import { describeJob } from '../format';
 import { MAX_SCREENSHOTS, SCREENSHOT_SETS, screenshots, withScreenshots } from '../screenshots';
+import { Banner } from './Banner';
 import { Button } from './Button';
 import { ProjectIcon } from './ProjectIcon';
 import { ScreenshotSet } from './ScreenshotSet';
@@ -68,6 +78,20 @@ function errorMessage(e: unknown): string {
   return e instanceof Error ? e.message : String(e);
 }
 
+function appName(project: string): string {
+  return project.split('/').pop() ?? project;
+}
+
+/** Whether this is the daemon's error for an app folder that's gone (`project "<path>": No such file…`). */
+function folderGone(message: string, project: string | null): project is string {
+  return !!project && message.includes(`project "${project}": No such file or directory`);
+}
+
+/** The daemon's message for a folder that's gone is a raw OS error; say it plainly instead. */
+function friendly(message: string, project: string | null): string {
+  return folderGone(message, project) ? `${appName(project)}'s folder no longer exists (${project}).` : message;
+}
+
 function when(unix: number): string {
   return new Date(unix * 1000).toLocaleString();
 }
@@ -79,8 +103,9 @@ interface Props {
 
 /** Pull an app's store listing, edit it per locale, and push the edits back, with every version kept. */
 export function ListingsView({ jobs, token }: Props) {
-  // Apps Launchbay has built for, newest first, plus any folder chosen here.
-  const known = useMemo(() => [...new Set(jobs.map((j) => j.cwd))], [jobs]);
+  // Apps with jobs or listings whose folders still exist, newest first, plus any folder chosen here.
+  const [known, setKnown] = useState<string[]>([]);
+  const newestJob = jobs[0]?.id ?? 0;
   const [chosen, setChosen] = useState<string | null>(null);
   const project = chosen ?? known[0] ?? null;
   const projects = chosen && !known.includes(chosen) ? [chosen, ...known] : known;
@@ -93,6 +118,18 @@ export function ListingsView({ jobs, token }: Props) {
   const [error, setError] = useState<string | null>(null);
 
   const [reloads, setReloads] = useState(0);
+  const [projectReloads, setProjectReloads] = useState(0);
+
+  useEffect(() => {
+    let stale = false;
+    listProjects(token).then(
+      (p) => !stale && setKnown(p),
+      (e: unknown) => !stale && setError(errorMessage(e)),
+    );
+    return () => {
+      stale = true;
+    };
+  }, [newestJob, projectReloads, token]);
 
   // This app's pull, push and screenshot jobs on this platform, newest first; the list reloads whenever one
   // changes state.
@@ -157,6 +194,15 @@ export function ListingsView({ jobs, token }: Props) {
 
   const pull = () => act(async () => project && (await queueListing(token, 'pull', { platform, project })));
   const capture = () => act(async () => project && (await queueScreenshots(token, project, platform)));
+  const remove = (p: string) =>
+    act(async () => {
+      await hideProject(token, p);
+      if (chosen === p) {
+        setChosen(null);
+      }
+      setLocale(null);
+      setProjectReloads((n) => n + 1);
+    });
   const push = () =>
     act(async () => project && (await queueListing(token, 'push', { ids: pending.map((l) => l.id), platform, project })));
   const save = () =>
@@ -223,40 +269,61 @@ export function ListingsView({ jobs, token }: Props) {
 
   return (
     <View className="flex-1">
-      <View className="flex-row flex-wrap items-center gap-2 border-b border-stone-200 px-4 py-2.5 dark:border-stone-800">
-        {projects.map((p) => (
-          <Pressable
-            accessibilityLabel={p.split('/').pop()}
-            accessibilityRole="button"
-            accessibilityState={{ selected: p === project }}
-            className={`flex-row items-center gap-1.5 rounded-md border px-2 py-1 ${
-              p === project ? 'border-blue-600 bg-blue-50 dark:bg-blue-950' : 'border-stone-300 dark:border-stone-700'
-            }`}
-            key={p}
-            onAccessibilityTap={() => setChosen(p)}
-            onPress={() => {
-              setChosen(p);
-              setLocale(null);
-            }}
-          >
-            <ProjectIcon key={p} project={p} size={20} token={token} />
-            <Text className="text-[13px] text-stone-900 dark:text-stone-100">{p.split('/').pop()}</Text>
-          </Pressable>
-        ))}
-        <Button label="Choose…" onPress={chooseProject} />
-        <View className="ml-3 flex-row gap-1">
-          <Button label="iOS" onPress={() => setPlatform('ios')} primary={platform === 'ios'} />
-          <Button label="Android" onPress={() => setPlatform('android')} primary={platform === 'android'} />
+      <View className="gap-2 border-b border-stone-200 px-4 py-2.5 dark:border-stone-800">
+        <View className="flex-row items-center gap-2">
+          <ScrollView contentContainerClassName="items-center gap-2" horizontal showsHorizontalScrollIndicator={false}>
+            {projects.map((p) => (
+              <View
+                className={`flex-row items-center gap-1.5 rounded-md border px-2 py-1 ${
+                  p === project ? 'border-blue-600 bg-blue-50 dark:bg-blue-950' : 'border-stone-300 dark:border-stone-700'
+                }`}
+                key={p}
+              >
+                <Pressable
+                  accessibilityLabel={appName(p)}
+                  accessibilityRole="button"
+                  accessibilityState={{ selected: p === project }}
+                  className="flex-row items-center gap-1.5"
+                  onAccessibilityTap={() => setChosen(p)}
+                  onPress={() => {
+                    setChosen(p);
+                    setLocale(null);
+                  }}
+                >
+                  <ProjectIcon key={p} project={p} size={20} token={token} />
+                  <Text className="text-[13px] text-stone-900 dark:text-stone-100">{appName(p)}</Text>
+                </Pressable>
+                {p === project && (
+                  <Pressable
+                    accessibilityLabel={`Remove ${appName(p)} from the list`}
+                    accessibilityRole="button"
+                    hitSlop={6}
+                    onAccessibilityTap={() => remove(p)}
+                    onPress={() => remove(p)}
+                  >
+                    <Text className="text-[12px] text-stone-500 dark:text-stone-400">✕</Text>
+                  </Pressable>
+                )}
+              </View>
+            ))}
+          </ScrollView>
+          <Button label="Choose…" onPress={chooseProject} />
         </View>
-        <View className="ml-auto flex-row gap-2">
-          <Button label="Capture screenshots" onPress={capture} />
-          <Button label="Pull from store" onPress={pull} />
-          <Button
-            disabled={!pending.length}
-            label={pending.length ? `Push ${pending.length} edited ${pending.length === 1 ? 'locale' : 'locales'}` : 'Push'}
-            onPress={push}
-            primary
-          />
+        <View className="flex-row items-center gap-2">
+          <View className="flex-row gap-1">
+            <Button label="iOS" onPress={() => setPlatform('ios')} primary={platform === 'ios'} />
+            <Button label="Android" onPress={() => setPlatform('android')} primary={platform === 'android'} />
+          </View>
+          <View className="ml-auto flex-row gap-2">
+            <Button label="Capture screenshots" onPress={capture} />
+            <Button label="Pull from store" onPress={pull} />
+            <Button
+              disabled={!pending.length}
+              label={pending.length ? `Push ${pending.length} edited ${pending.length === 1 ? 'locale' : 'locales'}` : 'Push'}
+              onPress={push}
+              primary
+            />
+          </View>
         </View>
       </View>
       {lastJob && (
@@ -267,7 +334,15 @@ export function ListingsView({ jobs, token }: Props) {
           {lastJob.status === 'failed' ? ' (its log is under Jobs)' : ''}
         </Text>
       )}
-      {error && <Text className="px-4 pt-2 text-orange-700 dark:text-orange-400">{error}</Text>}
+      {error && (
+        <Banner
+          action={
+            folderGone(error, project) ? { label: 'Remove from list', onPress: () => remove(project) } : undefined
+          }
+          message={friendly(error, project)}
+          onDismiss={() => setError(null)}
+        />
+      )}
 
       <View className="flex-1 flex-row">
         <View className="w-[180px] border-r border-stone-200 bg-white dark:border-stone-800 dark:bg-stone-900">

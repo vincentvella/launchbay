@@ -118,7 +118,8 @@ impl Db {
                images TEXT NOT NULL,
                job_id INTEGER,
                created_at INTEGER NOT NULL);
-             CREATE INDEX IF NOT EXISTS listings_app ON listings(project, platform, locale, id);",
+             CREATE INDEX IF NOT EXISTS listings_app ON listings(project, platform, locale, id);
+             CREATE TABLE IF NOT EXISTS hidden_projects(path TEXT PRIMARY KEY);",
         )?;
         // Columns added after the first release.
         let has_ccache: bool = c.query_row(
@@ -300,6 +301,31 @@ impl Db {
     }
 
     /// The newest snapshot of what the store has for a locale: the last pull or push.
+    /// Every project with jobs or listing snapshots, most recently used first, minus hidden ones.
+    pub fn projects(&self) -> Result<Vec<String>> {
+        let mut stmt = self.0.prepare(
+            "SELECT path FROM (
+               SELECT cwd AS path, MAX(id) AS recent FROM jobs GROUP BY cwd
+               UNION ALL
+               SELECT project, 0 FROM listings GROUP BY project)
+             WHERE path NOT IN (SELECT path FROM hidden_projects)
+             GROUP BY path ORDER BY MAX(recent) DESC",
+        )?;
+        let rows = stmt.query_map([], |r| r.get(0))?;
+        Ok(rows.collect::<rusqlite::Result<_>>()?)
+    }
+
+    /// Hides a project from `projects` (`false` shows it again). Its jobs and snapshots stay.
+    pub fn set_hidden(&self, path: &str, hidden: bool) -> Result<()> {
+        let sql = if hidden {
+            "INSERT OR IGNORE INTO hidden_projects(path) VALUES(?1)"
+        } else {
+            "DELETE FROM hidden_projects WHERE path = ?1"
+        };
+        self.0.execute(sql, [path])?;
+        Ok(())
+    }
+
     /// Every image hash any listing snapshot uses.
     pub fn listing_images(&self) -> Result<std::collections::HashSet<String>> {
         let mut stmt = self.0.prepare("SELECT images FROM listings")?;
@@ -326,5 +352,33 @@ impl Db {
             .0
             .query_row(&sql, params![project, platform, locale], listing_row)
             .optional()?)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn projects_newest_first_with_listing_only_ones_last_and_hidden_ones_out() {
+        let db = Db::open(Path::new(":memory:")).unwrap();
+        db.insert("ios", &[], "/w/old", None, 1).unwrap();
+        db.insert("ios", &[], "/w/new", None, 2).unwrap();
+        db.insert_listing(
+            "/w/listed",
+            "ios",
+            "en-US",
+            "pulled",
+            &BTreeMap::new(),
+            &BTreeMap::new(),
+            None,
+            3,
+        )
+        .unwrap();
+        assert_eq!(db.projects().unwrap(), ["/w/new", "/w/old", "/w/listed"]);
+        db.set_hidden("/w/new", true).unwrap();
+        assert_eq!(db.projects().unwrap(), ["/w/old", "/w/listed"]);
+        db.set_hidden("/w/new", false).unwrap();
+        assert_eq!(db.projects().unwrap()[0], "/w/new");
     }
 }

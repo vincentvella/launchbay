@@ -91,12 +91,15 @@ impl Config {
 /// Reads and checks `launchbay.json`'s `screenshots`, for `platform` if given.
 pub fn load(project: &Path, platform: Option<&str>) -> Result<Config> {
     let path = project.join("launchbay.json");
-    let text = fs::read_to_string(&path).with_context(|| {
-        format!(
-            "no {}; it names the screens and devices to capture",
-            path.display()
-        )
-    })?;
+    let Ok(text) = fs::read_to_string(&path) else {
+        let app = project
+            .file_name()
+            .map_or("this app".into(), |n| n.to_string_lossy());
+        bail!(
+            "{app} has no launchbay.json yet; it lists the screens and devices to capture \
+             (see Store screenshots in launchbay's README)"
+        );
+    };
     let json: serde_json::Value =
         serde_json::from_str(&text).with_context(|| format!("parsing {}", path.display()))?;
     let cfg: Config = serde_json::from_value(json["screenshots"].clone())
