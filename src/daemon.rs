@@ -512,6 +512,9 @@ struct NewSubmit {
     /// Defaults to the build job's project.
     project: Option<String>,
     at: Option<String>,
+    /// Release notes for the upload, in `notes_language` (en-US by default).
+    notes: Option<String>,
+    notes_language: Option<String>,
 }
 
 /// Queues a store upload on the artifact's platform's submit lane.
@@ -539,7 +542,7 @@ async fn submits(State(d): State<S>, Json(s): Json<NewSubmit>) -> ApiResult<Json
     crate::build::load_section(FsPath::new(&project), "submit", &profile)
         .map_err(|e| bad(format!("{e:#}")))?;
     let at = parse_at(s.at.as_deref())?;
-    let cmd = [
+    let mut cmd = vec![
         exe()?,
         "run-submit".into(),
         "--path".into(),
@@ -549,6 +552,13 @@ async fn submits(State(d): State<S>, Json(s): Json<NewSubmit>) -> ApiResult<Json
         "--project".into(),
         project.clone(),
     ];
+    if let Some(notes) = s.notes.filter(|n| !n.trim().is_empty()) {
+        let lang = s.notes_language.unwrap_or_else(|| "en-US".into());
+        if !lang.chars().all(|c| c.is_ascii_alphanumeric() || c == '-') || lang.is_empty() {
+            return Err(bad(format!("{lang:?} is not a language code")));
+        }
+        cmd.extend(["--notes".into(), notes, "--notes-language".into(), lang]);
+    }
     Ok(Json(insert_job(
         &d,
         &format!("{platform}-submit"),
