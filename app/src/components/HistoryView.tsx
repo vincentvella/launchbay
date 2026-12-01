@@ -4,7 +4,7 @@ import { Pressable, ScrollView, Text, View } from 'react-native';
 import type { Job } from '../api';
 import { duration } from '../format';
 import type { BuildStats } from '../stats';
-import { buildStats, RECENT } from '../stats';
+import { buildStats, ccacheHitRate, RECENT } from '../stats';
 import { STATUS_DOT } from '../status';
 import { ProjectIcon } from './ProjectIcon';
 
@@ -26,13 +26,19 @@ function runSeconds(job: Job): number {
   return (job.finished_at ?? 0) - (job.started_at ?? 0);
 }
 
+function barLabel(job: Job): string {
+  const rate = ccacheHitRate(job);
+  const ccache = rate === null ? '' : `, ccache ${Math.round(rate * 100)}% hits`;
+  return `job ${job.id} ${job.status} in ${duration(runSeconds(job))}${ccache}`;
+}
+
 function Bars({ onSelect, runs }: { onSelect: (id: number) => void; runs: Job[] }) {
   const longest = Math.max(1, ...runs.map(runSeconds));
   return (
     <View className="flex-row items-end gap-[3px]" style={{ height: BAR_HEIGHT }}>
       {runs.map((job) => (
         <Pressable
-          accessibilityLabel={`job ${job.id} ${job.status} in ${duration(runSeconds(job))}`}
+          accessibilityLabel={barLabel(job)}
           accessibilityRole="button"
           key={job.id}
           onAccessibilityTap={() => onSelect(job.id)}
@@ -53,6 +59,7 @@ function Row({ onSelect, stats, token }: RowProps) {
   const timing = [
     stats.medianSeconds !== null && `median ${duration(stats.medianSeconds)}`,
     stats.lastSeconds !== null && `last ${duration(stats.lastSeconds)}`,
+    stats.ccacheHitRate !== null && `ccache ${Math.round(stats.ccacheHitRate * 100)}% hits`,
   ].filter(Boolean);
   return (
     <View className="flex-row items-center gap-3 border-b border-stone-200 px-4 py-3 dark:border-stone-800">
@@ -82,7 +89,7 @@ export function HistoryView({ jobs, onSelect, token }: Props) {
   return (
     <ScrollView className="flex-1">
       <Text className="px-4 pb-1 pt-3 text-xs text-stone-500 dark:text-stone-400">
-        The last {RECENT} finished builds of each kind; timing counts successful runs only. Click a bar to open its job.
+        The last {RECENT} finished builds of each kind; timing and ccache count successful runs only. Click a bar to open its job.
       </Text>
       {stats.map((s) => (
         <Row key={s.key} onSelect={onSelect} stats={s} token={token} />

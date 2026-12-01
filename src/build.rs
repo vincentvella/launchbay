@@ -164,6 +164,9 @@ pub fn run(a: BuildArgs) -> Result<PathBuf> {
 
     let out = home.join("artifacts").join(&job);
     fs::create_dir_all(&out)?;
+    // ccache's own counters are global, so overlapping builds would mix; this log is ours alone.
+    let ccache_log = work.join("ccache-stats.log");
+    env.insert("CCACHE_STATSLOG".into(), ccache_log.display().to_string());
     let artifact = match a.platform.as_str() {
         "ios" => {
             let team = apple_team(&a.project, &a.profile);
@@ -173,7 +176,32 @@ pub fn run(a: BuildArgs) -> Result<PathBuf> {
         p => bail!("unknown platform {p:?}"),
     };
     step(&format!("artifact: {}", artifact.display()));
+    if let Some((hits, misses)) = fs::read_to_string(&ccache_log)
+        .ok()
+        .and_then(|log| ccache_counts(&log))
+    {
+        println!(
+            "ccache: {hits} of {} native compiles were cache hits",
+            hits + misses
+        );
+        let id: i64 = job.parse()?;
+        crate::db::Db::open(&home.join("launchbay.db"))?.set_ccache(id, hits, misses)?;
+    }
     Ok(artifact)
+}
+
+/// Hits and misses in a ccache stats log (CCACHE_STATSLOG): a `# file` line per compile, then its
+/// counters. Compiles ccache couldn't cache at all (linking, odd flags) are neither. None if empty.
+fn ccache_counts(log: &str) -> Option<(i64, i64)> {
+    let (mut hits, mut misses) = (0, 0);
+    for line in log.lines() {
+        match line.trim() {
+            "direct_cache_hit" | "preprocessed_cache_hit" => hits += 1,
+            "cache_miss" => misses += 1,
+            _ => {}
+        }
+    }
+    (hits + misses > 0).then_some((hits, misses))
 }
 
 /// LAUNCHBAY_APPLE_TEAM_ID, else appleTeamId from the submit profile named like the build
@@ -838,6 +866,14 @@ fn newest_with_ext(dir: &Path, ext: &str) -> Result<Option<PathBuf>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn ccache_counts_hits_and_misses_per_compile() {
+        let log = "# a.c\ncache_miss\ndirect_cache_miss\nlocal_storage_miss\n# a.c\ndirect_cache_hit\n\
+                   local_storage_hit\n# b.c\npreprocessed_cache_hit\n# link\ncalled_for_link\n";
+        assert_eq!(ccache_counts(log), Some((2, 1)));
+        assert_eq!(ccache_counts("# link\ncalled_for_link\n"), None);
+    }
     use serde_json::json;
 
     #[test]

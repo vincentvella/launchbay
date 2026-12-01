@@ -62,3 +62,16 @@ test('a kind that never succeeded has no timing', () => {
   const [stats] = buildStats([job('/w/helm', 'ios', 'failed', 10)]);
   expect([stats.medianSeconds, stats.lastSeconds, stats.failed]).toEqual([null, null, 1]);
 });
+
+test('ccache hit rate comes from the newest successful run that recorded one', () => {
+  const jobs = [
+    { ...job('/w/helm', 'android', 'succeeded', 184), ccache_hits: 30, ccache_misses: 70 },
+    { ...job('/w/helm', 'android', 'succeeded', 74), ccache_hits: 99, ccache_misses: 1 },
+    { ...job('/w/helm', 'android', 'failed', 20), ccache_hits: 0, ccache_misses: 5 },
+    job('/w/helm', 'android', 'succeeded', 70),
+    job('/w/cue', 'ios', 'succeeded', 300),
+  ];
+  const [cue, helm] = buildStats(jobs);
+  expect(helm.ccacheHitRate).toBe(0.99);
+  expect(cue.ccacheHitRate).toBeNull();
+});
