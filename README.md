@@ -243,6 +243,12 @@ would fail. `launchbay service install` captures `PATH`, `JAVA_HOME`, `ANDROID_H
 Arguments after `--` go to the daemon (`launchbay service install -- --limit android=2`). The
 log is `~/.launchbay/daemon.log`; `launchbay service uninstall` removes the agent.
 
+Running jobs outlive the daemon, so restarting it (to install a new build, say:
+`cargo install --path . && launchctl kickstart -k gui/$(id -u)/com.vincentvella.launchbay.daemon`)
+doesn't cost a build. Each job runs under `launchbay supervise`, which records how it ended in
+`~/.launchbay/status/`; the next daemon picks still-running jobs back up, and takes the result of
+any that finished while it was down from there.
+
 The first `bun run package` compiles an optimized host into `app/.basalt/build-release`, which
 takes a while; later runs reuse it. For development, run against Metro instead:
 

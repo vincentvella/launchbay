@@ -17,7 +17,6 @@ use serde::Deserialize;
 use serde_json::{Value, json};
 use std::{
     collections::{BTreeMap, HashMap},
-    os::unix::process::ExitStatusExt,
     path::{Path as FsPath, PathBuf},
     process::Stdio,
     sync::{Arc, Mutex},
@@ -78,9 +77,11 @@ pub async fn run(
         .with_context(|| format!("port {port} is busy; is another launchbay daemon running?"))?;
     std::fs::create_dir_all(home.join("logs"))?;
     let db = Db::open(&home.join("launchbay.db"))?;
-    recover(&db)?;
-    // Nothing is running now, so every leftover build workdir is garbage.
-    let _ = std::fs::remove_dir_all(home.join("work"));
+    let adopted = recover(&db, &home)?;
+    if adopted.is_empty() {
+        // Nothing is running now, so every leftover build workdir is garbage.
+        let _ = std::fs::remove_dir_all(home.join("work"));
+    }
 
     let d = Arc::new(Daemon {
         db: Mutex::new(db),
@@ -94,6 +95,10 @@ pub async fn run(
         wake: Notify::new(),
         events: broadcast::channel(256).0,
     });
+    for (id, pid) in adopted {
+        eprintln!("job {id}: still running from the previous daemon (pid {pid}); watching it");
+        tokio::spawn(watch_adopted(d.clone(), id, pid));
+    }
     tokio::spawn(scheduler(d.clone()));
     if let Some(policy) = d.prune {
         tokio::spawn(prune_loop(d.clone(), policy));
@@ -163,21 +168,47 @@ fn notify(j: &Job) {
     }
 }
 
-/// Jobs left `running` by a daemon that died: stop their process group and mark them failed.
-fn recover(db: &Db) -> Result<()> {
+/// Jobs left `running` by the previous daemon. Each runs under its own `launchbay supervise`,
+/// which outlives the daemon: one still running is adopted (returned, to be watched until it
+/// exits); one that ended meanwhile gets the result its supervisor recorded.
+fn recover(db: &Db, home: &FsPath) -> Result<Vec<(i64, i32)>> {
+    let mut adopted = Vec::new();
     for j in db.running()? {
-        if let Some(pid) = j.pid.filter(|&pid| same_process(pid, &j.cmd[0])) {
-            signal_group(pid, libc::SIGTERM);
+        if let Some(pid) = j.pid.filter(|&pid| same_process(pid, "launchbay")) {
+            adopted.push((j.id, pid));
+            continue;
         }
-        db.finish(
-            j.id,
+        let path = crate::supervise::status_path(home, j.id);
+        let (status, code, err) = result(crate::supervise::read(&path), j.cancel_requested);
+        db.finish(j.id, status, code, err.as_deref(), now())?;
+        let _ = std::fs::remove_file(path);
+    }
+    Ok(adopted)
+}
+
+/// A job's final status, exit code and error from how its command ended (`None`: unknown).
+fn result(
+    outcome: Option<crate::supervise::Outcome>,
+    canceled: bool,
+) -> (&'static str, Option<i32>, Option<String>) {
+    match outcome {
+        Some(o) if canceled => ("canceled", o.code, None),
+        Some(o) if o.success() => ("succeeded", Some(0), None),
+        Some(o) => (
+            "failed",
+            o.code,
+            Some(match o.signal {
+                Some(n) => format!("killed by signal {n}"),
+                None => format!("exited with code {}", o.code.unwrap_or(-1)),
+            }),
+        ),
+        None if canceled => ("canceled", None, None),
+        None => (
             "failed",
             None,
-            Some("daemon restarted while job was running"),
-            now(),
-        )?;
+            Some("the job's exit status was lost across a daemon restart".into()),
+        ),
     }
-    Ok(())
 }
 
 /// Guards against pid reuse: only true if `pid` still leads its own group and runs `prog`.
@@ -294,8 +325,14 @@ fn tick(d: &S) -> Result<()> {
 
 fn spawn(d: &S, j: &Job) -> Result<i32> {
     let log = std::fs::File::create(d.home.join("logs").join(format!("{}.log", j.id)))?;
-    let mut child = tokio::process::Command::new(&j.cmd[0])
-        .args(&j.cmd[1..])
+    let status = crate::supervise::status_path(&d.home, j.id);
+    let _ = std::fs::remove_file(&status);
+    let mut child = tokio::process::Command::new(std::env::current_exe()?)
+        .arg("supervise")
+        .arg("--status")
+        .arg(&status)
+        .arg("--")
+        .args(&j.cmd)
         .current_dir(&j.cwd)
         .env("LAUNCHBAY_JOB_ID", j.id.to_string())
         .env("LAUNCHBAY_HOME", &d.home)
@@ -310,44 +347,50 @@ fn spawn(d: &S, j: &Job) -> Result<i32> {
 
     let (d, id) = (d.clone(), j.id);
     tokio::spawn(async move {
-        let res = child.wait().await;
-        {
-            let db = d.db.lock().unwrap();
-            let canceled = db
-                .get(id)
-                .ok()
-                .flatten()
-                .is_some_and(|j| j.cancel_requested);
-            let (status, code, err) = match res {
-                Ok(s) if canceled => ("canceled", s.code(), None),
-                Ok(s) if s.success() => ("succeeded", Some(0), None),
-                Ok(s) => (
-                    "failed",
-                    s.code(),
-                    Some(match s.signal() {
-                        Some(n) => format!("killed by signal {n}"),
-                        None => format!("exited with code {}", s.code().unwrap_or(-1)),
-                    }),
-                ),
-                Err(e) => ("failed", None, Some(e.to_string())),
-            };
-            if let Err(e) = db.finish(id, status, code, err.as_deref(), now()) {
-                eprintln!("job {id}: could not record result: {e:#}");
-            }
-            if let Some(a) = first_entry(&d.home.join("artifacts").join(id.to_string())) {
-                let _ = db.set_artifact(id, &a.to_string_lossy());
-            }
-            d.emit(&db, id);
-            if d.notify
-                && status != "canceled"
-                && let Ok(Some(j)) = db.get(id)
-            {
-                notify(&j);
-            }
-        }
-        d.wake.notify_one();
+        // The supervisor's file says how the command ended; its own status is the fallback for
+        // a supervisor that was killed outright (a cancel's SIGKILL).
+        let own = child.wait().await.ok().map(crate::supervise::Outcome::of);
+        let outcome = crate::supervise::read(&status).or(own);
+        finish_job(&d, id, outcome);
     });
     Ok(pid)
+}
+
+/// Watches a job started by a previous daemon until its supervisor exits.
+async fn watch_adopted(d: S, id: i64, pid: i32) {
+    // Not our child, so it can't be waited on; launchd reaps it, and kill(pid, 0) fails once it's gone.
+    while unsafe { libc::kill(pid, 0) } == 0 {
+        tokio::time::sleep(Duration::from_secs(1)).await;
+    }
+    let outcome = crate::supervise::read(&crate::supervise::status_path(&d.home, id));
+    finish_job(&d, id, outcome);
+}
+
+fn finish_job(d: &S, id: i64, outcome: Option<crate::supervise::Outcome>) {
+    {
+        let db = d.db.lock().unwrap();
+        let canceled = db
+            .get(id)
+            .ok()
+            .flatten()
+            .is_some_and(|j| j.cancel_requested);
+        let (status, code, err) = result(outcome, canceled);
+        if let Err(e) = db.finish(id, status, code, err.as_deref(), now()) {
+            eprintln!("job {id}: could not record result: {e:#}");
+        }
+        let _ = std::fs::remove_file(crate::supervise::status_path(&d.home, id));
+        if let Some(a) = first_entry(&d.home.join("artifacts").join(id.to_string())) {
+            let _ = db.set_artifact(id, &a.to_string_lossy());
+        }
+        d.emit(&db, id);
+        if d.notify
+            && status != "canceled"
+            && let Ok(Some(j)) = db.get(id)
+        {
+            notify(&j);
+        }
+    }
+    d.wake.notify_one();
 }
 
 async fn auth(State(d): State<S>, req: Request, next: Next) -> Result<Response, StatusCode> {
