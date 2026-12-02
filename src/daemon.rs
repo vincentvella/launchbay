@@ -455,6 +455,9 @@ struct NewBuild {
     apk: bool,
     #[serde(default)]
     submit: bool,
+    /// Release notes for the upload `submit` queues, in `notes_language` (en-US by default).
+    notes: Option<String>,
+    notes_language: Option<String>,
     at: Option<String>,
 }
 
@@ -482,6 +485,10 @@ async fn builds(State(d): State<S>, Json(b): Json<NewBuild>) -> ApiResult<Json<V
             return Err(bad("can't submit a simulator build"));
         }
     }
+    let notes = notes_args(b.notes, b.notes_language)?;
+    if !notes.is_empty() && !b.submit {
+        return Err(bad("release notes are for the upload; add --submit"));
+    }
     let at = parse_at(b.at.as_deref())?;
     let (exe, project) = (exe()?, project.to_string_lossy().into_owned());
     let mut jobs = Vec::new();
@@ -506,6 +513,7 @@ async fn builds(State(d): State<S>, Json(b): Json<NewBuild>) -> ApiResult<Json<V
         }
         if b.submit {
             cmd.push("--submit".into());
+            cmd.extend(notes.iter().cloned());
         }
         jobs.push(insert_job(&d, p, &cmd, &project, at)?);
     }
@@ -525,6 +533,18 @@ struct NewSubmit {
     /// Release notes for the upload, in `notes_language` (en-US by default).
     notes: Option<String>,
     notes_language: Option<String>,
+}
+
+/// `--notes <text> --notes-language <lang>` for an upload, or nothing when there are no notes.
+fn notes_args(notes: Option<String>, lang: Option<String>) -> ApiResult<Vec<String>> {
+    let Some(notes) = notes.filter(|n| !n.trim().is_empty()) else {
+        return Ok(Vec::new());
+    };
+    let lang = lang.unwrap_or_else(|| "en-US".into());
+    if !lang.chars().all(|c| c.is_ascii_alphanumeric() || c == '-') || lang.is_empty() {
+        return Err(bad(format!("{lang:?} is not a language code")));
+    }
+    Ok(vec!["--notes".into(), notes, "--notes-language".into(), lang])
 }
 
 /// Queues a store upload on the artifact's platform's submit lane.
@@ -562,13 +582,7 @@ async fn submits(State(d): State<S>, Json(s): Json<NewSubmit>) -> ApiResult<Json
         "--project".into(),
         project.clone(),
     ];
-    if let Some(notes) = s.notes.filter(|n| !n.trim().is_empty()) {
-        let lang = s.notes_language.unwrap_or_else(|| "en-US".into());
-        if !lang.chars().all(|c| c.is_ascii_alphanumeric() || c == '-') || lang.is_empty() {
-            return Err(bad(format!("{lang:?} is not a language code")));
-        }
-        cmd.extend(["--notes".into(), notes, "--notes-language".into(), lang]);
-    }
+    cmd.extend(notes_args(s.notes, s.notes_language)?);
     Ok(Json(insert_job(
         &d,
         &format!("{platform}-submit"),

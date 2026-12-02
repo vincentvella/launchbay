@@ -80,9 +80,11 @@ launchbay build --platform all --submit               # each build queues its up
 launchbay submit --job 12                             # upload a finished build job's artifact
 launchbay submit --path app-release.aab --at 09:00    # scheduled upload of a file
 launchbay submit --job 12 --notes "Fixes pairing"     # with release notes (--notes-language, default en-US)
+launchbay build --platform android --submit --notes "Fixes pairing"   # notes for the upload it queues
 ```
 
-`--notes` (or the notes box behind the app's Submit to store button) goes on the new Play release
+`--notes` (or the notes box behind the app's Submit to store button, or under Submit when built in
+New build) goes on the new Play release
 as its release notes, or, for an `.ipa`, on the uploaded build's TestFlight What to Test. The
 TestFlight step runs after the upload, so if it fails (say, the API key lacks the role) the job
 still succeeds and its log says why. The App Store's What's New is edited in the listings tab.
