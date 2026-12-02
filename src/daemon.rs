@@ -544,7 +544,12 @@ fn notes_args(notes: Option<String>, lang: Option<String>) -> ApiResult<Vec<Stri
     if !lang.chars().all(|c| c.is_ascii_alphanumeric() || c == '-') || lang.is_empty() {
         return Err(bad(format!("{lang:?} is not a language code")));
     }
-    Ok(vec!["--notes".into(), notes, "--notes-language".into(), lang])
+    Ok(vec![
+        "--notes".into(),
+        notes,
+        "--notes-language".into(),
+        lang,
+    ])
 }
 
 /// Queues a store upload on the artifact's platform's submit lane.
