@@ -49,10 +49,11 @@ extern "C" fn ignore(_: libc::c_int) {}
 pub fn run(status: &Path, cmd: &[String]) -> Result<()> {
     // Cancel signals the whole process group. The supervisor must live to record the result, but
     // SIG_IGN would be inherited by the command; a handler is reset to the default by exec.
+    let handler = ignore as extern "C" fn(libc::c_int) as libc::sighandler_t;
     unsafe {
-        libc::signal(libc::SIGTERM, ignore as libc::sighandler_t);
-        libc::signal(libc::SIGINT, ignore as libc::sighandler_t);
-        libc::signal(libc::SIGHUP, ignore as libc::sighandler_t);
+        libc::signal(libc::SIGTERM, handler);
+        libc::signal(libc::SIGINT, handler);
+        libc::signal(libc::SIGHUP, handler);
     }
     let (prog, args) = cmd.split_first().context("supervise needs a command")?;
     let outcome = match std::process::Command::new(prog).args(args).status() {
