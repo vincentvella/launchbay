@@ -79,20 +79,35 @@ ok "failure recorded, retry runs a new job"
 # A job whose command can't start fails cleanly instead of hanging.
 N=$(add -- /no/such/binary)
 wait_status "$N" failed
+lb logs "$N" | grep -q "could not start" || fail "unstartable: log should say why"
 ok "unstartable command fails"
 
-# Crash recovery: kill -9 the daemon mid-job; on restart the job is failed and its process stopped.
+# Restarts: jobs outlive the daemon. Kill it mid-job (-9, and launchd's SIGTERM alike); the next
+# daemon adopts the running jobs and records how they really end, including one that ended
+# while no daemon was up.
 wait_status "$A3" succeeded 10
-C=$(add --lane recover -- sleep 317)
-wait_status "$C" running
+C=$(add --lane recover -- sh -c 'echo before; sleep 2; echo after')
+X=$(add --lane recover2 -- sh -c 'sleep 1; exit 4')
+wait_status "$C" running; wait_status "$X" running
 CPID=$(field "$C" pid)
 kill -9 "$DPID"; wait "$DPID" 2>/dev/null || true
-kill -0 "$CPID" 2>/dev/null || fail "job died with the daemon (expected it to outlive it)"
+kill -0 "$CPID" 2>/dev/null || fail "job died with the daemon"
+sleep 1.5 # X ends with no daemon to see it
 start
-[ "$(field "$C" status)" = failed ] || fail "orphan not marked failed"
-sleep 0.5
-kill -0 "$CPID" 2>/dev/null && fail "orphaned process $CPID still running"
-ok "crash recovery fails + stops orphaned job"
+[ "$(field "$C" status)" = running ] || fail "running job not adopted: $(field "$C" status)"
+[ "$(field "$X" status)" = failed ] && [ "$(field "$X" exit_code)" = 4 ] \
+  || fail "job that ended during the restart: $(field "$X" status) $(field "$X" exit_code)"
+wait_status "$C" succeeded 5
+lb logs "$C" | grep -q after || fail "adopted job's log lost its later output"
+[ -z "$(ls "$LAUNCHBAY_HOME/status")" ] || fail "status files left behind: $(ls "$LAUNCHBAY_HOME/status")"
+K=$(add --lane recover -- sleep 317)
+wait_status "$K" running
+kill "$DPID"; wait "$DPID" 2>/dev/null || true
+start
+wait_status "$K" running
+lb cancel "$K" >/dev/null
+wait_status "$K" canceled 5
+ok "restart adopts running jobs, records ones that ended meanwhile, can still cancel them"
 
 # Submit plumbing, without touching a store: no credentials means a clear failure, no network.
 unset LAUNCHBAY_ASC_KEY_ID LAUNCHBAY_ASC_ISSUER_ID LAUNCHBAY_ASC_KEY_PATH LAUNCHBAY_PLAY_SERVICE_ACCOUNT

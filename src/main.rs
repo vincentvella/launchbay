@@ -6,6 +6,7 @@ mod prune;
 mod screenshots;
 mod service;
 mod submit;
+mod supervise;
 
 use anyhow::{Context, Result, bail};
 use chrono::{DateTime, Local, NaiveDateTime, NaiveTime, TimeZone};
@@ -219,6 +220,14 @@ enum Cmd {
         #[arg(long, default_value = "en-US")]
         notes_language: String,
     },
+    /// Runs a job's command and records how it ended; the daemon starts every job through this
+    #[command(hide = true)]
+    Supervise {
+        #[arg(long)]
+        status: PathBuf,
+        #[arg(last = true, required = true)]
+        cmd: Vec<String>,
+    },
     /// Uploads one artifact; the daemon starts this for submit jobs
     #[command(hide = true)]
     RunSubmit {
@@ -346,7 +355,7 @@ fn main() -> Result<()> {
                     "path": artifact, "profile": profile, "project": project,
                     "notes": notes, "notes_language": notes_language,
                 });
-                let job: Job = serde_json::from_str(&api(port, "POST", "/submits", Some(body))?)?;
+                let job: Job = serde_json::from_str(&api_through_restart(port, "/submits", body)?)?;
                 println!("\n==> queued submit job {}", job.id);
             }
             Ok(())
@@ -399,6 +408,7 @@ fn main() -> Result<()> {
             project,
             ids,
         }),
+        Cmd::Supervise { status, cmd } => supervise::run(&status, &cmd),
         Cmd::RunSubmit {
             path,
             profile,
@@ -580,6 +590,24 @@ fn ws_stream(port: u16, path: &str, mut on_event: impl FnMut(serde_json::Value))
             Err(e) => return Err(e.into()),
         }
     }
+}
+
+/// POSTs from inside a job, which outlives a daemon restart: launchd can take up to 10s to bring
+/// the daemon back, so a refused connection is retried for a minute. Refused means nothing was
+/// queued, so the retry can't queue twice.
+// shortcut: a request cut off mid-flight gets the same error and is retried too, so a daemon dying
+// inside that one request could queue the upload twice; tell the two apart if that ever happens.
+fn api_through_restart(port: u16, path: &str, body: serde_json::Value) -> Result<String> {
+    for _ in 0..30 {
+        match api(port, "POST", path, Some(body.clone())) {
+            Err(e) if format!("{e}").starts_with("can't reach the daemon") => {
+                eprintln!("{e:#}; retrying in 2s");
+                std::thread::sleep(std::time::Duration::from_secs(2));
+            }
+            res => return res,
+        }
+    }
+    api(port, "POST", path, Some(body))
 }
 
 fn api(port: u16, method: &str, path: &str, body: Option<serde_json::Value>) -> Result<String> {
