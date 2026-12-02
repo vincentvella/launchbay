@@ -136,6 +136,12 @@ enum Cmd {
         /// Queue a store upload of each build when it succeeds
         #[arg(long)]
         submit: bool,
+        /// Release notes for those uploads: on the new Play release, or TestFlight's What to Test
+        #[arg(long, requires = "submit")]
+        notes: Option<String>,
+        /// The language of --notes
+        #[arg(long, default_value = "en-US")]
+        notes_language: String,
         /// When to start; same forms as `add --at`
         #[arg(long)]
         at: Option<String>,
@@ -208,6 +214,10 @@ enum Cmd {
         apk: bool,
         #[arg(long)]
         submit: bool,
+        #[arg(long)]
+        notes: Option<String>,
+        #[arg(long, default_value = "en-US")]
+        notes_language: String,
     },
     /// Uploads one artifact; the daemon starts this for submit jobs
     #[command(hide = true)]
@@ -298,12 +308,15 @@ fn main() -> Result<()> {
             simulator,
             apk,
             submit,
+            notes,
+            notes_language,
             at,
         } => {
             let project = fs::canonicalize(project.unwrap_or(std::env::current_dir()?))?;
             let body = serde_json::json!({
                 "platform": platform, "profile": profile, "project": project,
                 "simulator": simulator, "apk": apk, "submit": submit, "at": at,
+                "notes": notes, "notes_language": notes_language,
             });
             let jobs: Vec<Job> = serde_json::from_str(&api(port, "POST", "/builds", Some(body))?)?;
             for j in jobs {
@@ -318,6 +331,8 @@ fn main() -> Result<()> {
             simulator,
             apk,
             submit,
+            notes,
+            notes_language,
         } => {
             let artifact = build::run(build::BuildArgs {
                 platform,
@@ -327,8 +342,10 @@ fn main() -> Result<()> {
                 apk,
             })?;
             if submit {
-                let body =
-                    serde_json::json!({ "path": artifact, "profile": profile, "project": project });
+                let body = serde_json::json!({
+                    "path": artifact, "profile": profile, "project": project,
+                    "notes": notes, "notes_language": notes_language,
+                });
                 let job: Job = serde_json::from_str(&api(port, "POST", "/submits", Some(body))?)?;
                 println!("\n==> queued submit job {}", job.id);
             }

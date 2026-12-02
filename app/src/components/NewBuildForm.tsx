@@ -24,6 +24,8 @@ export function NewBuildForm({ onQueued, token }: Props) {
   const [build, setBuild] = useState<NewBuild>({
     apk: false,
     at: '',
+    notes: '',
+    notes_language: 'en-US',
     platform: 'all',
     profile: 'production',
     project: '',
@@ -48,7 +50,8 @@ export function NewBuildForm({ onQueued, token }: Props) {
     setError(null);
     setBusy(true);
     try {
-      onQueued(await queueBuild(token, build));
+      // Notes typed before "Submit when built" was turned off are not for anything.
+      onQueued(await queueBuild(token, build.submit ? build : { ...build, notes: '' }));
     } catch (e) {
       setError(e instanceof Error ? e.message : String(e));
     } finally {
@@ -104,6 +107,32 @@ export function NewBuildForm({ onQueued, token }: Props) {
           <Button disabled={busy || !build.project} label="Queue build" onPress={submit} primary />
         </View>
       </View>
+      {build.submit && (
+        <View className="gap-2">
+          <View className="flex-row items-center gap-2">
+            <Text className="text-stone-900 dark:text-stone-100">
+              Release notes, or What to Test on TestFlight (optional), in
+            </Text>
+            <TextInput
+              accessibilityLabel="Notes language"
+              className={`w-[90px] font-mono ${INPUT}`}
+              onChangeText={(language) => update({ notes_language: language })}
+              placeholder="en-US"
+              placeholderTextColorClassName={PLACEHOLDER}
+              value={build.notes_language}
+            />
+          </View>
+          <TextInput
+            accessibilityLabel="Release notes"
+            className={`min-h-[64px] ${INPUT}`}
+            multiline
+            onChangeText={(notes) => update({ notes })}
+            placeholder="What's new in this release"
+            placeholderTextColorClassName={PLACEHOLDER}
+            value={build.notes}
+          />
+        </View>
+      )}
       {error && <Text className="text-orange-700 dark:text-orange-400">{error}</Text>}
     </View>
   );

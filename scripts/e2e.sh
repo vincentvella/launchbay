@@ -119,8 +119,17 @@ out=$(lb build --platform ios --simulator --submit --project "$P" 2>&1 || true);
 ids=$(lb build --platform all --project "$P" | awk '{print $3}')
 for id in $ids; do wait_status "$id" failed; lb logs "$id" | grep -q "git init" || fail "job $id: expected git error"; done
 [ "$(for id in $ids; do field "$id" lane; done | tr '\n' ' ')" = "ios android " ] || fail "build lanes"
+echo '{"build":{"production":{}},"submit":{"production":{}}}' >"$P/eas.json"
+out=$(curl -s -X POST "http://127.0.0.1:$LAUNCHBAY_PORT/builds" -H "authorization: Bearer $(cat "$LAUNCHBAY_HOME/token")" \
+  -H 'content-type: application/json' \
+  -d "{\"platform\":\"android\",\"project\":\"$P\",\"notes\":\"hi\"}")
+grep -q "add --submit" <<<"$out" || fail "notes without submit: $out"
+B=$(lb build --platform android --project "$P" --submit --notes "Fixes the TV button" --notes-language fr-FR --at +1d | awk '{print $3}')
+[ "$(lb ls --json | jq -r ".[] | select(.id == $B) | .cmd | index(\"--notes\") as \$i | .[\$i+1] + \"|\" + .[\$i+3]")" = "Fixes the TV button|fr-FR" ] \
+  || fail "build notes not passed through"
+lb cancel "$B" >/dev/null
 rm -rf "$P"
-ok "builds endpoint validates profiles and queues per-platform jobs"
+ok "builds endpoint validates profiles, queues per-platform jobs, carries upload notes"
 
 # /screenshots checks launchbay.json up front.
 P=$(mktemp -d)

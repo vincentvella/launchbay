@@ -33,6 +33,9 @@ export type LogEvent = { data: string; id: number; type: 'log' } | { job: Job; t
 export interface NewBuild {
   apk: boolean;
   at: string;
+  /** Release notes for the uploads `submit` queues; the daemon ignores them when blank. */
+  notes: string;
+  notes_language: string;
   platform: 'all' | 'android' | 'ios';
   profile: string;
   project: string;
