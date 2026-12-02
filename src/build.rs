@@ -325,7 +325,7 @@ fn transient(e: &anyhow::Error) -> bool {
 }
 
 /// Runs `f`, and again after each delay (seconds) while it fails transiently.
-fn retry_transient<T>(delays: &[u64], mut f: impl FnMut() -> Result<T>) -> Result<T> {
+pub(crate) fn retry_transient<T>(delays: &[u64], mut f: impl FnMut() -> Result<T>) -> Result<T> {
     let mut delays = delays.iter();
     loop {
         match f() {

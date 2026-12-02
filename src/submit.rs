@@ -535,13 +535,15 @@ impl Play {
     }
 
     pub(crate) fn create_edit(&self) -> Result<String> {
-        let edit = read(
-            self.http
-                .post(&self.edits)
-                .header("Authorization", &self.auth)
-                .send_json(json!({})),
-            "creating edit",
-        )?;
+        let edit = retry(|| {
+            read(
+                self.http
+                    .post(&self.edits)
+                    .header("Authorization", &self.auth)
+                    .send_json(json!({})),
+                "creating edit",
+            )
+        })?;
         Ok(edit["id"]
             .as_str()
             .context("Play returned an edit without an id")?
@@ -549,24 +551,28 @@ impl Play {
     }
 
     pub(crate) fn get(&self, id: &str, what: &str) -> Result<Value> {
-        read(
-            self.http
-                .get(&format!("{}/{id}/{what}", self.edits))
-                .header("Authorization", &self.auth)
-                .call(),
-            &format!("listing {what}"),
-        )
+        retry(|| {
+            read(
+                self.http
+                    .get(&format!("{}/{id}/{what}", self.edits))
+                    .header("Authorization", &self.auth)
+                    .call(),
+                &format!("listing {what}"),
+            )
+        })
     }
 
     pub(crate) fn put_track(&self, id: &str, track: &str, release: Value) -> Result<()> {
         let body = json!({ "track": track, "releases": [release] });
-        read(
-            self.http
-                .put(&format!("{}/{id}/tracks/{track}", self.edits))
-                .header("Authorization", &self.auth)
-                .send_json(body),
-            "updating track",
-        )?;
+        retry(|| {
+            read(
+                self.http
+                    .put(&format!("{}/{id}/tracks/{track}", self.edits))
+                    .header("Authorization", &self.auth)
+                    .send_json(&body),
+                "updating track",
+            )
+        })?;
         Ok(())
     }
 
@@ -575,13 +581,25 @@ impl Play {
         if let Some(b) = p["changesNotSentForReview"].as_bool() {
             url.push_str(&format!("?changesNotSentForReview={b}"));
         }
-        read(
-            self.http
-                .post(&url)
-                .header("Authorization", &self.auth)
-                .send_empty(),
-            "committing edit",
-        )?;
+        let mut tries = 0;
+        retry(|| {
+            tries += 1;
+            read(
+                self.http
+                    .post(&url)
+                    .header("Authorization", &self.auth)
+                    .send_empty(),
+                "committing edit",
+            )
+        })
+        .map_err(|e| {
+            // An edit is gone once committed, so a retry's 404 can mean the failed try got through.
+            if tries > 1 && format!("{e:#}").contains("HTTP 404") {
+                e.context("an earlier try may have saved this release; check Play Console before retrying")
+            } else {
+                e
+            }
+        })?;
         Ok(())
     }
 
@@ -593,6 +611,11 @@ impl Play {
             .header("Authorization", &self.auth)
             .call();
     }
+}
+
+/// Play answers 5xx and 429 now and then (a 503 committing Helm's edit, once); those are retried.
+fn retry<T>(f: impl FnMut() -> Result<T>) -> Result<T> {
+    crate::build::retry_transient(&[5, 15, 45], f)
 }
 
 pub(crate) fn agent() -> ureq::Agent {
@@ -969,7 +992,11 @@ pub(crate) mod tests {
 
     /// A fake Google token endpoint + Play Edits API that records each call. `fail_track` makes
     /// the track update return 400 so the edit cleanup path runs.
-    fn fake_play(fail_track: bool) -> (String, Arc<Mutex<Vec<String>>>, tokio::runtime::Runtime) {
+    /// `flaky_commit`: the first commit answers 503, as Play once did.
+    fn fake_play(
+        fail_track: bool,
+        flaky_commit: bool,
+    ) -> (String, Arc<Mutex<Vec<String>>>, tokio::runtime::Runtime) {
         let calls = Arc::new(Mutex::new(Vec::new()));
         let rt = tokio::runtime::Runtime::new().unwrap();
         let listener = rt
@@ -987,8 +1014,15 @@ pub(crate) mod tests {
                     .headers
                     .get("authorization")
                     .is_some_and(|v| v == "Bearer tok");
-                log.lock().unwrap().push(format!("{} {path}", parts.method));
+                let first_commit = {
+                    let mut log = log.lock().unwrap();
+                    log.push(format!("{} {path}", parts.method));
+                    path.contains(":commit") && log.iter().filter(|c| c.contains(":commit")).count() == 1
+                };
                 let reply = |s: StatusCode, v: Value| (s, v.to_string());
+                if flaky_commit && first_commit {
+                    return reply(StatusCode::SERVICE_UNAVAILABLE, json!({ "error": "unavailable" }));
+                }
                 if path == "/token" {
                     let form = String::from_utf8_lossy(&body);
                     assert!(
@@ -1180,7 +1214,7 @@ pub(crate) mod tests {
 
     #[test]
     fn play_upload_flow() {
-        let (base, calls, _rt) = fake_play(false);
+        let (base, calls, _rt) = fake_play(false, false);
         let (_dir, args, profile) = fixture(&base);
         android(&args, &profile, &base).unwrap();
         let edits = "/androidpublisher/v3/applications/com.example.app/edits";
@@ -1197,8 +1231,29 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn play_retries_a_commit_that_play_was_too_busy_for() {
+        let (base, calls, _rt) = fake_play(false, true);
+        let (_dir, args, profile) = fixture(&base);
+        android(&args, &profile, &base).unwrap();
+        let commits = calls
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|c| c.contains(":commit"))
+            .count();
+        assert_eq!(commits, 2);
+        assert!(
+            !calls
+                .lock()
+                .unwrap()
+                .iter()
+                .any(|c| c.starts_with("DELETE"))
+        );
+    }
+
+    #[test]
     fn play_failure_deletes_edit() {
-        let (base, calls, _rt) = fake_play(true);
+        let (base, calls, _rt) = fake_play(true, false);
         let (_dir, args, profile) = fixture(&base);
         let err = android(&args, &profile, &base).unwrap_err().to_string();
         assert!(
@@ -1228,7 +1283,7 @@ pub(crate) mod tests {
 
     #[test]
     fn play_promote_copies_newest_release() {
-        let (base, calls, _rt) = fake_play(false);
+        let (base, calls, _rt) = fake_play(false, false);
         let (_dir, args, profile) = fixture(&base);
         play_promote(
             &promote_args("production", Some(0.2)),
@@ -1252,7 +1307,7 @@ pub(crate) mod tests {
 
     #[test]
     fn play_promote_empty_track_deletes_edit() {
-        let (base, calls, _rt) = fake_play(false);
+        let (base, calls, _rt) = fake_play(false, false);
         let (_dir, args, profile) = fixture(&base);
         let mut a = promote_args("production", None);
         a.from = "alpha".into();
@@ -1292,7 +1347,7 @@ pub(crate) mod tests {
 
     #[test]
     fn play_latest_takes_max_of_files_and_releases() {
-        let (base, calls, _rt) = fake_play(false);
+        let (base, calls, _rt) = fake_play(false, false);
         let (_dir, args, profile) = fixture(&base);
         assert_eq!(play_latest(&args.project, &profile, &base).unwrap(), 7);
         assert_eq!(
@@ -1326,7 +1381,7 @@ pub(crate) mod tests {
 
     #[test]
     fn asc_latest_finds_app_by_bundle_id_and_takes_max() {
-        let (base, _calls, _rt) = fake_play(false);
+        let (base, _calls, _rt) = fake_play(false, false);
         let (dir, p) = asc_fixture();
         assert_eq!(asc_latest(&dir.0, &p, &base).unwrap(), 12);
     }
@@ -1335,7 +1390,7 @@ pub(crate) mod tests {
     #[cfg(target_os = "macos")]
     #[test]
     fn testflight_notes_find_the_uploaded_build_and_add_the_locale() {
-        let (base, calls, _rt) = fake_play(false);
+        let (base, calls, _rt) = fake_play(false, false);
         let (dir, p) = asc_fixture();
         let app = dir.0.join("Payload/App.app");
         fs::create_dir_all(&app).unwrap();
@@ -1365,7 +1420,7 @@ pub(crate) mod tests {
 
     #[test]
     fn asc_review_renames_editable_version_attaches_build_and_submits() {
-        let (base, calls, _rt) = fake_play(false);
+        let (base, calls, _rt) = fake_play(false, false);
         let (dir, p) = asc_fixture();
         let mut a = promote_args("app-store", None);
         a.platform = "ios".into();
