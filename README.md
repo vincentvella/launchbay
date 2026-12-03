@@ -102,7 +102,9 @@ and these environment variables, read by the daemon, take precedence:
 | | | `android.track` (default `internal`), `releaseStatus`, `rollout`, `changesNotSentForReview`, `applicationId` |
 
 iOS uploads use `xcrun altool --upload-package --wait` with an App Store Connect API key, so the job
-ends when Apple has processed the build and it's on TestFlight. Without a key path, altool looks
+ends when Apple has processed the build and it's on TestFlight. A network or server error from altool is
+retried after 30 seconds, 2 minutes and 5 minutes; a rejected build fails at once. If a retry is
+turned away as a redundant upload, an earlier attempt delivered the build and the job succeeds. Without a key path, altool looks
 for `AuthKey_<id>.p8` in `~/.appstoreconnect/private_keys`. Android uploads use the Play Edits API
 with a service account: create an edit, upload, set the track release, commit; a failed step
 deletes the edit so it doesn't block the next upload. The package name comes from

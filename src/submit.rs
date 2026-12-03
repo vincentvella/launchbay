@@ -90,12 +90,93 @@ fn ios(a: &SubmitArgs, p: &Value) -> Result<()> {
         "\n==> Uploading {} to App Store Connect (waits for Apple's processing)",
         a.path.display()
     );
-    let status = cmd.status().context("could not run xcrun altool")?;
-    if !status.success() {
-        bail!("altool upload failed ({status})");
-    }
+    upload_with_retries(&[30, 120, 300], || run_logged(&mut cmd))?;
     println!("\n==> Uploaded; the build is processed and on TestFlight");
     Ok(())
+}
+
+/// altool output that means Apple or the network hiccuped, not that the build is wrong.
+fn altool_transient(out: &str) -> bool {
+    [
+        "NSURLErrorDomain",
+        "network connection was lost",
+        "request timed out",
+        "Could not connect to the server",
+        "Internet connection appears to be offline",
+        "status code 500",
+        "status code 502",
+        "status code 503",
+        "status code 504",
+        "status code 429",
+        "Internal Server Error",
+        "Service Unavailable",
+        "Bad Gateway",
+        "Gateway Timeout",
+    ]
+    .iter()
+    .any(|s| out.contains(s))
+}
+
+/// Runs the upload, and again after each delay (seconds) while it fails transiently. `run`
+/// returns whether altool succeeded and what it printed.
+fn upload_with_retries(
+    delays: &[u64],
+    mut run: impl FnMut() -> Result<(bool, String)>,
+) -> Result<()> {
+    for attempt in 0.. {
+        let (ok, out) = run()?;
+        if ok {
+            return Ok(());
+        }
+        // An attempt that failed while waiting on Apple may still have delivered the build.
+        if attempt > 0 && out.contains("ITMS-90189") {
+            println!("\n==> An earlier attempt delivered this build");
+            return Ok(());
+        }
+        match delays.get(attempt) {
+            Some(&secs) if altool_transient(&out) => {
+                println!("\n==> altool hit a network or server error, retrying in {secs}s");
+                std::thread::sleep(std::time::Duration::from_secs(if cfg!(test) {
+                    0
+                } else {
+                    secs
+                }));
+            }
+            _ => bail!("altool upload failed"),
+        }
+    }
+    unreachable!()
+}
+
+/// Runs `cmd` with its output going to the job log as it comes, and returns it too.
+fn run_logged(cmd: &mut Command) -> Result<(bool, String)> {
+    use std::io::{BufRead, BufReader};
+    use std::process::Stdio;
+    let mut child = cmd
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .context("could not run xcrun altool")?;
+    let pipe = |r: Box<dyn std::io::Read + Send>, err: bool| {
+        std::thread::spawn(move || {
+            let mut seen = String::new();
+            for line in BufReader::new(r).lines().map_while(Result::ok) {
+                if err {
+                    eprintln!("{line}");
+                } else {
+                    println!("{line}");
+                }
+                seen.push_str(&line);
+                seen.push('\n');
+            }
+            seen
+        })
+    };
+    let out = pipe(Box::new(child.stdout.take().unwrap()), false);
+    let err = pipe(Box::new(child.stderr.take().unwrap()), true);
+    let status = child.wait()?;
+    let text = out.join().unwrap_or_default() + &err.join().unwrap_or_default();
+    Ok((status.success(), text))
 }
 
 /// CFBundleVersion and CFBundleShortVersionString of the app inside an .ipa.
@@ -976,6 +1057,65 @@ pub(crate) mod tests {
     use super::*;
     use axum::{Router, body::Bytes, extract::Request, http::StatusCode};
     use std::sync::{Arc, Mutex};
+
+    fn fake_altool(
+        runs: Vec<(bool, &'static str)>,
+    ) -> (Arc<Mutex<usize>>, impl FnMut() -> Result<(bool, String)>) {
+        let calls = Arc::new(Mutex::new(0));
+        let c = calls.clone();
+        let run = move || {
+            let mut n = c.lock().unwrap();
+            let (ok, out) = runs[*n];
+            *n += 1;
+            Ok((ok, out.to_string()))
+        };
+        (calls, run)
+    }
+
+    #[test]
+    fn altool_retries_network_errors_then_succeeds() {
+        let lost = "Error Domain=NSURLErrorDomain Code=-1005 \"The network connection was lost.\"";
+        let (calls, run) = fake_altool(vec![(false, lost), (false, "status code 503"), (true, "")]);
+        upload_with_retries(&[1, 1, 1], run).unwrap();
+        assert_eq!(*calls.lock().unwrap(), 3);
+    }
+
+    #[test]
+    fn altool_does_not_retry_a_rejected_build() {
+        let (calls, run) = fake_altool(vec![
+            (false, "ERROR ITMS-90062: invalid bundle"),
+            (true, ""),
+        ]);
+        assert!(upload_with_retries(&[1, 1, 1], run).is_err());
+        assert_eq!(*calls.lock().unwrap(), 1);
+    }
+
+    #[test]
+    fn altool_gives_up_after_the_last_retry() {
+        let t = "request timed out";
+        let (calls, run) = fake_altool(vec![(false, t), (false, t), (false, t)]);
+        assert!(upload_with_retries(&[1, 1], run).is_err());
+        assert_eq!(*calls.lock().unwrap(), 3);
+    }
+
+    #[test]
+    fn altool_redundant_upload_after_a_retry_means_it_landed() {
+        let dup = "ERROR ITMS-90189: Redundant Binary Upload.";
+        let (_, run) = fake_altool(vec![(false, "Gateway Timeout"), (false, dup)]);
+        upload_with_retries(&[1], run).unwrap();
+        // On the first attempt the same error is a real mistake (a reused build number).
+        let (_, run) = fake_altool(vec![(false, dup)]);
+        assert!(upload_with_retries(&[1], run).is_err());
+    }
+
+    #[test]
+    fn run_logged_returns_both_streams_and_the_exit() {
+        let mut cmd = Command::new("sh");
+        cmd.args(["-c", "echo out; echo err >&2; exit 3"]);
+        let (ok, text) = run_logged(&mut cmd).unwrap();
+        assert!(!ok);
+        assert!(text.contains("out\n") && text.contains("err\n"));
+    }
 
     #[test]
     fn platform_from_extension() {
