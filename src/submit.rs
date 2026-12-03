@@ -255,7 +255,7 @@ fn testflight_notes(a: &SubmitArgs, p: &Value, api: &str, lang: &str, text: &str
 }
 
 fn asc_credentials(p: &Value) -> Result<(String, String)> {
-    let need = "set LAUNCHBAY_ASC_KEY_ID / LAUNCHBAY_ASC_ISSUER_ID, or ascApiKeyId / ascApiKeyIssuerId in eas.json's submit profile";
+    let need = "set LAUNCHBAY_ASC_KEY_ID / LAUNCHBAY_ASC_ISSUER_ID, or ascApiKeyId / ascApiKeyIssuerId in the submit profile (eas.json or launchbay.toml)";
     Ok((
         setting("LAUNCHBAY_ASC_KEY_ID", &p["ascApiKeyId"]).context(need)?,
         setting("LAUNCHBAY_ASC_ISSUER_ID", &p["ascApiKeyIssuerId"]).context(need)?,
@@ -302,7 +302,7 @@ impl Asc {
             Some(id) => id,
             None => {
                 let bundle = app_json(project, "/expo/ios/bundleIdentifier").context(
-                    "no ios.bundleIdentifier in app.json; set ascAppId in eas.json's submit profile",
+                    "no ios.bundleIdentifier in app.json; set ascAppId in the submit profile (eas.json or launchbay.toml)",
                 )?;
                 let apps = asc.get(
                     &format!("/v1/apps?filter%5BbundleId%5D={bundle}"),
@@ -590,7 +590,7 @@ impl Play {
             &p["serviceAccountKeyPath"],
         )
         .context(
-            "set LAUNCHBAY_PLAY_SERVICE_ACCOUNT, or serviceAccountKeyPath in eas.json's submit profile",
+            "set LAUNCHBAY_PLAY_SERVICE_ACCOUNT, or serviceAccountKeyPath in the submit profile (eas.json or launchbay.toml)",
         )?;
         let sa_path = project.join(sa_path);
         let sa: Value = serde_json::from_str(
@@ -601,7 +601,7 @@ impl Play {
         let package = match p["applicationId"].as_str() {
             Some(id) => id.to_string(),
             None => app_json(project, "/expo/android/package").context(
-                "no android.package in app.json; set applicationId in eas.json's submit profile",
+                "no android.package in app.json; set applicationId in the submit profile (eas.json or launchbay.toml)",
             )?,
         };
         let http = agent();

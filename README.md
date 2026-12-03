@@ -73,6 +73,26 @@ no answer) is retried after 5, 15 and 45 seconds; anything else, or a hiccup tha
 fails the build with the store's error rather than building with a number the store would reject.
 Turn `autoIncrement` off to build with the project's own number.
 
+### Settings without eas.json
+
+An app without Expo can keep the same settings in `launchbay.toml` at its root: the same
+`build` and `submit` profiles and field names as eas.json, written as TOML. When a project has
+a `launchbay.toml`, launchbay reads it and ignores eas.json.
+
+```toml
+[build.production]
+env = { API_URL = "https://api.example.com" }
+ios = { scheme = "MyApp" }
+
+[build.preview]
+extends = "production"
+android = { buildType = "apk" }
+
+[submit.production]
+ios = { ascApiKeyId = "ABC123", ascApiKeyIssuerId = "..." }
+android = { serviceAccountKeyPath = "play.json", track = "internal" }
+```
+
 ## Submit
 
 ```bash

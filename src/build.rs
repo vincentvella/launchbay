@@ -72,19 +72,32 @@ pub fn load_profile(project: &Path, name: &str) -> Result<Profile> {
     profile_from(&load_section(project, "build", name)?)
 }
 
-/// Profile `name` from eas.json's `section` ("build" or "submit"), with `extends` applied.
-/// No eas.json, or no such section, gives an empty object.
-pub fn load_section(project: &Path, section: &str, name: &str) -> Result<Value> {
+/// The project's build settings: launchbay.toml if it has one (for apps without Expo), else
+/// eas.json. Both have the same shape: `build` and `submit` tables of named profiles. Returns
+/// the file name too, for messages; no file gives an empty object.
+pub fn load_settings(project: &Path) -> Result<(&'static str, Value)> {
+    let toml_path = project.join("launchbay.toml");
+    if let Ok(text) = fs::read_to_string(&toml_path) {
+        let v =
+            toml::from_str(&text).with_context(|| format!("parsing {}", toml_path.display()))?;
+        return Ok(("launchbay.toml", v));
+    }
     let path = project.join("eas.json");
     let Ok(text) = fs::read_to_string(&path) else {
-        return Ok(Value::Object(Default::default()));
+        return Ok(("eas.json", Value::Object(Default::default())));
     };
-    let json: Value =
-        serde_json::from_str(&text).with_context(|| format!("parsing {}", path.display()))?;
+    let v = serde_json::from_str(&text).with_context(|| format!("parsing {}", path.display()))?;
+    Ok(("eas.json", v))
+}
+
+/// Profile `name` from the settings' `section` ("build" or "submit"), with `extends` applied.
+/// No settings file, or no such section, gives an empty object.
+pub fn load_section(project: &Path, section: &str, name: &str) -> Result<Value> {
+    let (file, json) = load_settings(project)?;
     if json[section].is_null() {
         return Ok(Value::Object(Default::default()));
     }
-    resolve(&json[section], name, 0).with_context(|| format!("eas.json {section} profiles"))
+    resolve(&json[section], name, 0).with_context(|| format!("{file} {section} profiles"))
 }
 
 fn profile_from(p: &Value) -> Result<Profile> {
@@ -92,7 +105,7 @@ fn profile_from(p: &Value) -> Result<Profile> {
     for (k, v) in p["env"].as_object().into_iter().flatten() {
         let v = v
             .as_str()
-            .with_context(|| format!("eas.json env {k} must be a string"))?;
+            .with_context(|| format!("build profile env {k} must be a string"))?;
         env.insert(k.clone(), v.to_string());
     }
     let s = |v: &Value| v.as_str().map(String::from);
@@ -122,7 +135,7 @@ fn profile_from(p: &Value) -> Result<Profile> {
 
 fn resolve(build: &Value, name: &str, depth: usize) -> Result<Value> {
     if depth > 10 {
-        bail!("eas.json: `extends` loops through profile {name:?}");
+        bail!("`extends` loops through profile {name:?}");
     }
     let Some(p) = build.get(name) else {
         let names: Vec<_> = build
@@ -278,8 +291,7 @@ fn apple_team(project: &Path, profile: &str) -> String {
     {
         return t;
     }
-    let text = fs::read_to_string(project.join("eas.json")).unwrap_or_default();
-    let json: Value = serde_json::from_str(&text).unwrap_or_default();
+    let json = load_settings(project).map(|(_, v)| v).unwrap_or_default();
     json["submit"]
         .as_object()
         .into_iter()
@@ -308,7 +320,7 @@ fn next_build_number(a: &BuildArgs) -> Result<u64> {
     })
     .context(
         "couldn't read the latest build number from the store; fix the error above, or turn off \
-         autoIncrement in eas.json to build with the project's own number",
+         autoIncrement in the build profile to build with the project's own number",
     )?;
     println!("store has {n}; building {}", n + 1);
     Ok(n + 1)
@@ -554,7 +566,7 @@ fn default_scheme(workspace: &Path) -> Result<String> {
                 .find(|s| !s.ends_with("Tests") && !s.starts_with("Pods"))
                 .map(|s| s.to_string())
         })
-        .context("no app scheme in the workspace; set ios.scheme in eas.json")
+        .context("no app scheme in the workspace; set ios.scheme in the build profile")
 }
 
 fn build_android(
@@ -999,6 +1011,50 @@ mod tests {
             r.is_err() && calls == 1,
             "a missing credential isn't retried"
         );
+    }
+
+    #[test]
+    fn launchbay_toml_is_read_like_eas_json_and_wins_over_it() {
+        let dir = std::env::temp_dir().join(format!("lb-settings-{}", std::process::id()));
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(
+            dir.join("eas.json"),
+            r#"{"build":{"production":{"env":{"FROM":"eas"}}}}"#,
+        )
+        .unwrap();
+        assert_eq!(load_profile(&dir, "production").unwrap().env["FROM"], "eas");
+
+        fs::write(
+            dir.join("launchbay.toml"),
+            r#"
+[build.base]
+env = { FROM = "toml" }
+ios = { scheme = "Native" }
+
+[build.production]
+extends = "base"
+android = { buildType = "apk" }
+
+[submit.production]
+android = { track = "beta", serviceAccountKeyPath = "play.json" }
+"#,
+        )
+        .unwrap();
+        let p = load_profile(&dir, "production").unwrap();
+        assert_eq!(p.env["FROM"], "toml");
+        assert_eq!(p.scheme.as_deref(), Some("Native"));
+        assert!(p.apk);
+        let submit = load_section(&dir, "submit", "production").unwrap();
+        assert_eq!(submit["android"]["track"], "beta");
+        let err = load_section(&dir, "build", "nope").unwrap_err();
+        assert!(format!("{err:#}").contains("launchbay.toml build profiles"));
+
+        fs::write(dir.join("launchbay.toml"), "build = [").unwrap();
+        assert!(
+            load_profile(&dir, "production").is_err(),
+            "a broken file is an error, not ignored"
+        );
+        fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]
