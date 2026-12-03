@@ -122,7 +122,7 @@ enum Cmd {
     Build {
         #[arg(long, value_parser = ["ios", "android", "all"])]
         platform: String,
-        /// Build profile from eas.json (following `extends`); optional without an eas.json
+        /// Build profile from launchbay.toml or eas.json (following `extends`); optional without either
         #[arg(long, default_value = "production")]
         profile: String,
         /// The app's directory (defaults to the current one)
@@ -155,10 +155,10 @@ enum Cmd {
         /// Upload this file
         #[arg(long)]
         path: Option<PathBuf>,
-        /// Submit profile from eas.json (following `extends`); optional without an eas.json
+        /// Submit profile from launchbay.toml or eas.json (following `extends`); optional without either
         #[arg(long, default_value = "production")]
         profile: String,
-        /// The app's directory, for eas.json and relative key paths (defaults to the build job's, or the current one)
+        /// The app's directory, for its settings file and relative key paths (defaults to the build job's, or the current one)
         #[arg(long)]
         project: Option<PathBuf>,
         /// Release notes: on the new Play release, or TestFlight's What to Test for the build
