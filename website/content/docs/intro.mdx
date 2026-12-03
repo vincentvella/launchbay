@@ -1,0 +1,35 @@
+---
+title: What Launchbay is
+description: A local build and store-upload queue for Expo and React Native apps.
+---
+
+Launchbay builds, signs and uploads your Expo and React Native apps on your own Mac. It is three
+pieces:
+
+- **A daemon** that runs jobs from a queue. Each lane (`ios`, `android`, `ios-submit`, ...) has its
+  own concurrency limit, called its bays: one iOS build at a time, Android builds alongside, and
+  scheduled jobs wait for their time.
+- **A CLI**, `launchbay`, to queue builds, uploads and promotions and to follow their logs.
+- **A desktop app** that shows the queue live, streams logs, queues builds and edits store
+  listings.
+
+```bash
+launchbay build --platform all --profile production --submit
+launchbay ls
+launchbay logs -f 12
+```
+
+## Why local
+
+EAS Build runs your builds on Expo's machines. Launchbay runs the same kind of build on yours:
+it reads your [`eas.json`](/docs/settings), copies the checkout, runs `expo prebuild`, signs with
+the certificates, profiles and keys already on the Mac, and keeps native caches warm between
+builds. Nothing waits in a cloud queue, and nothing leaves the machine except the upload to the
+store.
+
+## Where to go next
+
+- [Install](/docs/install) the daemon, CLI and app.
+- [Builds](/docs/builds) covers what a build does, step by step.
+- [Settings](/docs/settings) covers `eas.json` and `launchbay.toml`.
+- [Submit](/docs/submit) and [Promote](/docs/promote) cover getting builds to the stores.

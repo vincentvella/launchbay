@@ -789,7 +789,7 @@ pub struct PromoteArgs {
     /// android: release status, e.g. draft (required while the app has never been published)
     #[arg(long)]
     pub status: Option<String>,
-    /// Submit profile from eas.json, for credentials and changesNotSentForReview
+    /// Submit profile from launchbay.toml or eas.json, for credentials and changesNotSentForReview
     #[arg(long, default_value = "production")]
     #[serde(default = "production")]
     pub profile: String,

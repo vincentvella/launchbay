@@ -1,0 +1,56 @@
+---
+title: Install
+description: The daemon and CLI from source, then the desktop app.
+---
+
+<Callout title="A signed download is on the way">
+  For now Launchbay installs from source. A notarized app you can download from
+  [GitHub Releases](https://github.com/vincentvella/launchbay/releases) is in the works.
+</Callout>
+
+## Requirements
+
+- macOS, with Xcode for iOS builds and uploads.
+- [Rust](https://rustup.rs) to build the daemon and CLI.
+- [Bun](https://bun.sh) for the desktop app.
+- For Android builds: a JDK (`JAVA_HOME`) and the Android SDK (`ANDROID_HOME`).
+- Optional: `ccache` (`brew install ccache`) to cache native Android compiles.
+
+## The daemon and CLI
+
+```bash
+git clone https://github.com/vincentvella/launchbay
+cd launchbay
+cargo install --path .        # launchbay on PATH, at a path that survives `cargo clean`
+launchbay service install     # the daemon as a launchd agent: at login, restarted if it dies
+```
+
+`launchbay service install` captures `PATH`, `JAVA_HOME`, `ANDROID_HOME`, `ANDROID_SDK_ROOT` and
+every `LAUNCHBAY_*` variable from the shell you run it in into
+`~/Library/LaunchAgents/com.vincentvella.launchbay.daemon.plist`. Run it from a shell where your
+builds work, and rerun it after changing any of those. Arguments after `--` go to the daemon:
+
+```bash
+launchbay service install -- --limit android=2
+```
+
+The log is `~/.launchbay/daemon.log`, and `launchbay service uninstall` removes the agent. To run
+the daemon in the foreground instead, use `launchbay daemon`.
+
+## The desktop app
+
+```bash
+cd app && bun install
+bun run package               # build/release/Launchbay.app: self-contained, ad hoc signed
+```
+
+Drag `Launchbay.app` into Applications. The first `bun run package` compiles an optimized host,
+which takes a while; later runs reuse it. See [Desktop app](/docs/desktop-app) for what it does.
+
+## Updating
+
+Running jobs outlive the daemon, so installing a new build doesn't cost one in progress:
+
+```bash
+cargo install --path . && launchctl kickstart -k gui/$(id -u)/com.vincentvella.launchbay.daemon
+```

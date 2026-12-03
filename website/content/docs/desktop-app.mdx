@@ -1,0 +1,45 @@
+---
+title: Desktop app
+description: The queue, logs, builds, promotions and store listings in one window.
+---
+
+The desktop app is a macOS app built on [Basalt](https://basaltjs.dev), React Native on the
+desktop. It talks to the daemon on `127.0.0.1:7717` and reconnects whenever the daemon restarts.
+
+## Queue
+
+The queue updates live. Select a job to stream its log; cancel or retry it from there. **New
+build** queues a build with a folder picker, the platform and profile, and optionally an upload
+with release notes once it succeeds. Each app shows with its icon, from `expo.icon` in its
+app.json.
+
+## History
+
+Finished builds are grouped by project and kind (platform, profile, simulator or APK). For each
+kind it shows the success rate, the median and last duration of successful runs, and the last 20
+runs as bars; click a bar to open that job. Android kinds also show the ccache hit rate of their
+latest successful build. It covers the 200 most recent jobs.
+
+## Submit and promote
+
+A finished build has a **Submit to store** button, with a box for release notes. A finished upload
+or promote job has a **Promote** button, which queues the same job as
+[`launchbay promote`](/docs/promote): on Android from one track (or a version code) to another,
+with an optional rollout or draft status; on iOS, a build to App Review. After a promote, From
+starts at the track it moved the release to, so widening a staged rollout only needs the new
+fraction.
+
+## Store listings
+
+See [Store listings](/docs/store-listings).
+
+## Notifications
+
+When a job succeeds or fails, the daemon posts a macOS notification (project, job and what it
+ran), so a long build doesn't need the app open. `launchbay daemon --no-notify` turns that off.
+
+<Callout type="warn" title="The app doesn't start the daemon">
+  Launched from Finder, an app gets macOS's bare GUI environment: no Homebrew on PATH and none of
+  your `LAUNCHBAY_*` settings, so builds would fail. Run the daemon with
+  `launchbay service install` (see [Install](/docs/install)).
+</Callout>

@@ -324,6 +324,7 @@ the policy (`--keep-days 0` turns it off); `launchbay prune [--days N] [--keep N
 The same pass deletes listing images in `blobs/` that no snapshot uses any more, once they're a day
 old (an image just imported may still be waiting in an unsaved edit).
 
-If the daemon dies mid-job, the next start marks that job failed and stops its process group.
+A job whose supervisor is gone too, with no recorded result (the Mac restarted mid-build, say), is
+marked failed when the daemon next starts.
 
 `scripts/e2e.sh` checks all of the above against a real daemon.

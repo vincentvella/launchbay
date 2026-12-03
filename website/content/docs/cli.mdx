@@ -1,0 +1,76 @@
+---
+title: CLI
+description: Every launchbay command and its options.
+---
+
+Every command talks to the daemon on `127.0.0.1:7717` (`--port` or `LAUNCHBAY_PORT` to change it).
+`launchbay <command> --help` prints the same options.
+
+Times for `--at`: `+10m`, `+2h`, `21:30`, `"2026-11-20 21:30"` or RFC 3339.
+
+## Queue
+
+| Command | What it does |
+|---|---|
+| `launchbay add --lane L [--at T] [--cwd D] -- cmd args...` | Queue any command on a lane (default `default`). |
+| `launchbay ls [--json]` | Recent jobs. |
+| `launchbay logs [-f] ID` | A job's log; `-f` follows it and exits 0 only if the job succeeded. |
+| `launchbay watch [--json]` | Job changes as they happen. |
+| `launchbay cancel ID` | Drop a queued job, or SIGTERM a running one's process group (SIGKILL after 10s). |
+| `launchbay retry ID` | Queue a fresh copy. |
+
+## Build
+
+`launchbay build --platform ios|android|all` queues one job per platform, on that platform's lane.
+
+| Option | |
+|---|---|
+| `--profile P` | Build profile, default `production`. See [Settings](/docs/settings). |
+| `--project DIR` | The app's directory, default the current one. |
+| `--simulator` | iOS: a simulator `.app` instead of a signed `.ipa`. |
+| `--apk` | Android: an `.apk` instead of an `.aab`. |
+| `--submit` | Queue a store upload of each build when it succeeds. |
+| `--notes TEXT`, `--notes-language L` | Release notes for those uploads (default `en-US`). |
+| `--at T` | When to start. |
+
+## Submit
+
+`launchbay submit --job ID` or `--path FILE` uploads to App Store Connect (`.ipa`) or Google Play
+(`.aab`, `.apk`). Options: `--profile`, `--project`, `--notes`, `--notes-language`, `--at`. See
+[Submit](/docs/submit).
+
+## Promote
+
+`launchbay promote --platform android|ios --to TRACK`. See [Promote](/docs/promote).
+
+| Option | |
+|---|---|
+| `--from TRACK` | Android: take the newest release on this track, default `internal`. |
+| `--version-code N` | The version code (Android) or build number (iOS, `--build-number`) instead of the newest. |
+| `--rollout F` | Android: staged rollout to this fraction (0 to 1); 1 completes it. |
+| `--status S` | Android: release status, such as `draft`. |
+| `--profile`, `--project`, `--at` | As for submit. |
+
+## Store screenshots
+
+`launchbay screenshots [--platform ios|android|all] [--locale en-US] [--project DIR] [--at T]`.
+See [Store screenshots](/docs/screenshots).
+
+## Daemon
+
+| Command | What it does |
+|---|---|
+| `launchbay daemon` | Run the daemon in the foreground. |
+| `launchbay service install [-- daemon args]` | Run it as a launchd agent with this shell's environment. |
+| `launchbay service uninstall` | Stop and remove the agent. |
+| `launchbay prune [--days N] [--keep N]` | Delete old artifacts and logs now. |
+
+`launchbay daemon` options:
+
+| Option | |
+|---|---|
+| `--limit LANE=N` | Max concurrent jobs on a lane (repeatable). `ios` defaults to 1. |
+| `--default-limit N` | Max for lanes without a `--limit`, default 1. |
+| `--no-notify` | No macOS notification when a job ends. |
+| `--keep-days N` | Prune artifacts and logs of jobs older than this, default 30 (0: never). |
+| `--keep-builds N` | Keep this many newest successful builds per project and platform, default 3. |

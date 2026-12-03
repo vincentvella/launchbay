@@ -1,0 +1,19 @@
+{
+  "title": "Launchbay",
+  "pages": [
+    "intro",
+    "install",
+    "desktop-app",
+    "---Building and shipping---",
+    "builds",
+    "settings",
+    "submit",
+    "promote",
+    "store-listings",
+    "screenshots",
+    "---Reference---",
+    "cli",
+    "api",
+    "state"
+  ]
+}
