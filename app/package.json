@@ -29,5 +29,6 @@
     "test": "bun test src",
     "typecheck": "tsc --noEmit"
   },
+  "license": "MIT",
   "private": true
 }

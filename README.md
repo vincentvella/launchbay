@@ -290,6 +290,20 @@ It reads the token from `~/.launchbay/token` through the shell (`basalt-subproce
 JS has no file access. Like the CLI, it follows `LAUNCHBAY_HOME` and `LAUNCHBAY_PORT`, so a dev
 build can talk to a second daemon. Metro defaults to port 8081; pass `-- --port <n>` if something else holds it.
 
+## Releasing the app
+
+```bash
+scripts/release-app.sh             # app/build/release/Launchbay-<version>.dmg, notarized
+scripts/release-app.sh --publish   # ...and a GitHub release v<version> with it
+```
+
+Packages the app signed with the Developer ID in the keychain (`LAUNCHBAY_SIGN_IDENTITY`, default
+`Developer ID Application`) and notarized (Basalt's `package-macos --notarize`), puts it in a DMG
+beside an Applications link, then signs, notarizes and staples the DMG too. Notarization uses
+`BASALT_NOTARY_*` if set, else the same App Store Connect key uploads use (`LAUNCHBAY_ASC_*`).
+The version comes from Cargo.toml; `--publish` refuses one that's already released. It runs on
+this Mac rather than in CI, so the signing certificate never leaves the keychain.
+
 ## API
 
 HTTP on `127.0.0.1:7717`, authenticated with `Authorization: Bearer <token>` or `?token=<token>`
