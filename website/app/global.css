@@ -1,0 +1,25 @@
+@import "tailwindcss";
+@import "fumadocs-ui/css/neutral.css";
+@import "fumadocs-ui/css/preset.css";
+
+/* One accent, checked for contrast as link text: #1d5fd1 on white 5.6:1, #7aa7ff on #121418 7.9:1. */
+:root {
+  --color-fd-primary: #1d5fd1;
+}
+
+.dark {
+  --color-fd-primary: #7aa7ff;
+  --color-fd-primary-foreground: #121418;
+  --color-fd-background: #121418;
+  --color-fd-card: #1a1d23;
+}
+
+html {
+  scrollbar-gutter: stable;
+}
+
+#nd-page table {
+  display: block;
+  overflow-x: auto;
+  max-width: 100%;
+}

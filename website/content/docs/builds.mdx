@@ -1,0 +1,62 @@
+---
+title: Builds
+description: What a build job does, from copying the checkout to the signed artifact.
+---
+
+```bash
+launchbay build --platform all --profile production   # one job per platform, on its own lane
+launchbay build --platform ios --simulator             # simulator .app, no signing
+launchbay build --platform android --apk --at 02:00
+```
+
+Each build job:
+
+1. Copies the git checkout (tracked and untracked-but-not-ignored files, like EAS) into
+   `~/.launchbay/work/<app>-<hash>-<platform>-<n>`, so iOS and Android builds of one app run side by
+   side. The path is the same for every build of that app and platform (a second slot when two
+   overlap), which keeps native compiles cacheable. Ignored files such as `.env.local` are not
+   copied; put build env in the eas.json profile.
+2. Installs dependencies from the lockfile (bun, pnpm, yarn or npm, frozen).
+3. Runs `expo prebuild` unless the native folder is committed (a bare project), same rule as EAS.
+4. iOS: `xcodebuild archive` + `-exportArchive`, or a simulator build. Every app and extension
+   target gets an installed profile for its bundle id and that profile's certificate from the
+   login keychain, the same material `appsign install` puts on the Mac. The profile kind follows
+   the eas.json profile: App Store by default, ad hoc for `distribution: internal`, development for
+   `distribution: internal` with `developmentClient: true` (EAS uses ad hoc there; Xcode's
+   development profiles, wildcard ones included, are what most Macs have), and enterprise for
+   `ios.enterpriseProvisioning: "universal"`. Xcode-managed profiles (Xcode's team profiles) are
+   used with automatic signing, others with manual signing. Launchbay never lets Xcode create
+   certificates or profiles (no `-allowProvisioningUpdates`): Apple caps Distribution certificates
+   per account. The team is
+   `LAUNCHBAY_APPLE_TEAM_ID`, else `appleTeamId` from eas.json's submit profiles, else the team
+   on the keychain's distribution certificate.
+   Android: `gradlew :app:bundleRelease` (or `assembleRelease` for `--apk`), signed with the upload
+   key from the project's `credentials.json` (the layout `eas-cli credentials` and `appsign install`
+   write: `android.keystore.keystorePath`, `keystorePassword`, `keyAlias`, `keyPassword`), so each
+   app gets its own key. Without one, `LAUNCHBAY_ANDROID_KEYSTORE`, `_KEYSTORE_PASSWORD`,
+   `_KEY_ALIAS` (and optionally `_KEY_PASSWORD`) on the daemon are used; without those, the
+   project's own release config, which for the Expo template is the debug key.
+5. Copies the artifact to `~/.launchbay/artifacts/<job>/`; the workdir is deleted when the build ends.
+
+Since every job starts from a fresh copy, Android builds use Gradle's local build cache
+(`--build-cache`) and, when `ccache` is on the daemon's PATH, ccache for the native CMake builds
+(`brew install ccache`). For Helm, that took a warm Android build from 184s to 74s, with every
+native compile a ccache hit. Each build counts its own hits and misses (through `CCACHE_STATSLOG`,
+so overlapping builds don't mix), prints them at the end of the log, and the History tab shows the
+latest hit rate per kind.
+Dependencies come from the package manager's own global cache.
+
+From an eas.json profile it reads `extends`, `env`, `distribution`, `developmentClient` and
+`ios.enterpriseProvisioning` (which pick the export method, above), `autoIncrement`, `ios.simulator`, `ios.buildConfiguration`, `ios.scheme`,
+`android.buildType` and `android.gradleCommand`. As on EAS, a `developmentClient` profile builds
+Debug (`ios.buildConfiguration` `Debug`, `gradleCommand` `:app:assembleDebug`) unless it sets those
+itself, which is what turns its dev launcher on. Everything else is ignored for now. Builds run
+with `EXPO_RELEASE=1`, so an app config can leave dev-only plugins out.
+
+With `autoIncrement`, the build number is one past the highest the store already has, read with
+the submit profile's credentials (below) before the build starts. A store hiccup (a 5xx, a 429,
+no answer) is retried after 5, 15 and 45 seconds; anything else, or a hiccup that outlasts that,
+fails the build with the store's error rather than building with a number the store would reject.
+Turn `autoIncrement` off to build with the project's own number.
+
+Apps without Expo can keep the same settings in `launchbay.toml`; see [Settings](/docs/settings).
