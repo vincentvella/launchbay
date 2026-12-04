@@ -5,6 +5,8 @@ mod listing;
 mod prune;
 mod screenshots;
 mod service;
+#[cfg(test)]
+mod settings_doc;
 mod submit;
 mod supervise;
 

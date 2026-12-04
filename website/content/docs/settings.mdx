@@ -108,7 +108,7 @@ The daemon reads these, and they win over the file. `launchbay service install` 
 | `LAUNCHBAY_ASC_KEY_ID`, `LAUNCHBAY_ASC_ISSUER_ID`, `LAUNCHBAY_ASC_KEY_PATH` | App Store Connect API key. |
 | `LAUNCHBAY_APPLE_TEAM_ID` | Apple team for signing. |
 | `LAUNCHBAY_PLAY_SERVICE_ACCOUNT` | Google Play service account JSON. |
-| `LAUNCHBAY_ANDROID_KEYSTORE`, `_KEYSTORE_PASSWORD`, `_KEY_ALIAS`, `_KEY_PASSWORD` | Upload key for apps without a `credentials.json`. |
+| `LAUNCHBAY_ANDROID_KEYSTORE`, `LAUNCHBAY_ANDROID_KEYSTORE_PASSWORD`, `LAUNCHBAY_ANDROID_KEY_ALIAS`, `LAUNCHBAY_ANDROID_KEY_PASSWORD` | Upload key for apps without a `credentials.json`. `LAUNCHBAY_ANDROID_KEY_PASSWORD` defaults to the keystore password. |
 | `LAUNCHBAY_HOME` | Where state lives, default `~/.launchbay`. |
 | `LAUNCHBAY_PORT` | Daemon port on 127.0.0.1, default 7717. |
 
