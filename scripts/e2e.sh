@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # End-to-end check of the queue against a real daemon: lane limits, cancel (queued + running),
-# scheduling, failure + retry, and crash recovery. Uses a throwaway LAUNCHBAY_HOME and port.
+# scheduling, failure + retry, crash recovery, and builds of git refs and watched tags. Uses a throwaway LAUNCHBAY_HOME and port.
 set -euo pipefail
 cd "$(dirname "$0")/.."
 cargo build -q
@@ -145,6 +145,40 @@ B=$(lb build --platform android --project "$P" --submit --notes "Fixes the TV bu
 lb cancel "$B" >/dev/null
 rm -rf "$P"
 ok "builds endpoint validates profiles, queues per-platform jobs, carries upload notes"
+
+# --ref: a ref that names no commit is refused at queue time; a real one reaches the job, which
+# exports that commit (these jobs then fail fast: the test repo has nothing to build).
+P=$(mktemp -d)
+g() { git -C "$P" -c user.name=t -c user.email=t@example.com "$@"; }
+jobs_at() { lb ls --json | jq "[.[] | select(.cmd | index(\"--git-ref\") as \$i | \$i != null and .[\$i+1] == \"$1\")] | length"; }
+g init -q; echo '{"build":{"production":{}}}' >"$P/eas.json"; g add .; g commit -qm one; g tag v1.0.0
+out=$(lb build --platform android --project "$P" --ref nope 2>&1 || true)
+grep -q "isn't a tag, branch or commit" <<<"$out" || fail "bad --ref accepted: $out"
+R=$(lb build --platform android --project "$P" --ref v1.0.0 | awk '{print $3}')
+grep -q "build android at v1.0.0" <<<"$(lb ls)" || fail "ls doesn't say which ref"
+wait_status "$R" failed 10
+grep -q "Exporting v1.0.0" <<<"$(lb logs "$R")" || fail "job didn't export the ref: $(lb logs "$R" | head -5)"
+ok "build --ref is validated at queue time and the job builds that commit"
+
+# Tag watches: tags that exist when the watch is made are old releases; one made after it gets a
+# build when the daemon polls (at start, then every 5 minutes), once, and other patterns don't.
+grep -q "1 existing tags" <<<"$(lb tags watch --project "$P" --platform android)" || fail "watch baseline"
+grep -q "v\*" <<<"$(lb tags ls)" || fail "tags ls"
+g commit -q --allow-empty -m two; g tag v1.1.0; g tag nightly-1
+kill "$DPID"; wait "$DPID" 2>/dev/null || true
+start
+for _ in $(seq 50); do [ "$(jobs_at v1.1.0)" = 1 ] && break; sleep 0.1; done
+[ "$(jobs_at v1.1.0)" = 1 ] || fail "new tag not built: $(grep tags: "$LAUNCHBAY_HOME/daemon.log")"
+[ "$(jobs_at nightly-1)" = 0 ] || fail "a tag outside the pattern was built"
+[ "$(jobs_at v1.0.0)" = 1 ] || fail "the baseline tag was built again"
+kill "$DPID"; wait "$DPID" 2>/dev/null || true
+start
+sleep 1
+[ "$(jobs_at v1.1.0)" = 1 ] || fail "a handled tag was built again after a restart"
+lb tags unwatch --project "$P"
+[ -z "$(lb tags ls)" ] || fail "unwatch left a watch"
+rm -rf "$P"
+ok "tag watches build each new matching tag once, not old ones or other patterns"
 
 # /screenshots checks launchbay.json up front.
 P=$(mktemp -d)
