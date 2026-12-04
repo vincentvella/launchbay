@@ -600,9 +600,11 @@ impl Play {
         .context("service account key is not JSON")?;
         let package = match p["applicationId"].as_str() {
             Some(id) => id.to_string(),
-            None => app_json(project, "/expo/android/package").context(
-                "no android.package in app.json; set applicationId in the submit profile (eas.json or launchbay.toml)",
-            )?,
+            None => app_json(project, "/expo/android/package")
+                .or_else(|| crate::build::gradle_application_id(project))
+                .context(
+                    "no android.package in app.json or applicationId in app/build.gradle; set applicationId in the submit profile (eas.json or launchbay.toml)",
+                )?,
         };
         let http = agent();
         let auth = format!("Bearer {}", google_token(&http, &sa)?);
