@@ -262,6 +262,12 @@ pub fn run(a: BuildArgs) -> Result<PathBuf> {
         sh(cmd, &app, &env)?;
     }
 
+    // Prebuild runs pod install itself; a bare project's Pods are installed here, before
+    // post-install, which is where EAS runs it too.
+    if bare && a.platform == "ios" && app.join("ios/Podfile").exists() {
+        step("pod install");
+        sh(vec!["pod".into(), "install".into()], &app.join("ios"), &env)?;
+    }
     hooks.run("eas-build-post-install", &env)?;
 
     let out = home.join("artifacts").join(&job);
@@ -273,7 +279,7 @@ pub fn run(a: BuildArgs) -> Result<PathBuf> {
         Ok(match a.platform.as_str() {
             "ios" => {
                 let team = apple_team(&a.project, &a.profile);
-                build_ios(&app, &profile, &out, &env, bare, build_number, &team)?
+                build_ios(&app, &profile, &out, &env, build_number, &team)?
             }
             "android" => build_android(&app, &a.project, &profile, &out, &env, build_number)?,
             "web" => {
@@ -497,15 +503,10 @@ fn build_ios(
     p: &Profile,
     out: &Path,
     env: &HashMap<String, String>,
-    bare: bool,
     build_number: Option<u64>,
     team: &str,
 ) -> Result<PathBuf> {
     let ios = app.join("ios");
-    if bare && ios.join("Podfile").exists() {
-        step("pod install");
-        sh(vec!["pod".into(), "install".into()], &ios, env)?;
-    }
     let workspace = find_ext(&ios, "xcworkspace")?.context("no .xcworkspace in ios/")?;
     let scheme = match &p.scheme {
         Some(s) => s.clone(),
