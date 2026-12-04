@@ -10,6 +10,11 @@
     }
   },
   "basalt": {
-    "desktops": ["macos"]
+    "desktops": [
+      "macos"
+    ],
+    "resources": {
+      "bin/launchbay": "../target/release/launchbay"
+    }
   }
 }

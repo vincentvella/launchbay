@@ -47,6 +47,17 @@ bun run package               # build/release/Launchbay.app: self-contained, ad 
 Drag `Launchbay.app` into Applications. The first `bun run package` compiles an optimized host,
 which takes a while; later runs reuse it. See [Desktop app](/docs/desktop-app) for what it does.
 
+The app carries its own copy of the `launchbay` CLI, so it can set up the daemon without
+`cargo install`. When no daemon is running it shows **Set up the daemon**, which runs
+`launchbay service install` from your login shell, so the agent gets the same PATH, `JAVA_HOME`,
+`ANDROID_HOME` and `LAUNCHBAY_*` settings as your terminal. The daemon then runs from inside the
+app, which is why it should be in Applications first. To use the same CLI in a terminal:
+
+```bash
+sudo mkdir -p /usr/local/bin
+sudo ln -sf /Applications/Launchbay.app/Contents/Resources/bin/launchbay /usr/local/bin/launchbay
+```
+
 ## Updating
 
 Running jobs outlive the daemon, so installing a new build doesn't cost one in progress:

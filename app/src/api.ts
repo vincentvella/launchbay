@@ -1,5 +1,7 @@
 import { addExitListener, addOutputListener, spawn } from 'basalt-subprocess';
 
+import { shellQuote } from './shell';
+
 /** Set by readToken from LAUNCHBAY_PORT, like the CLI; 7717 by default. */
 let port = 7717;
 const base = (): string => `http://127.0.0.1:${port}`;
@@ -165,9 +167,16 @@ export function socketUrl(token: string, path: string): string {
  * Reads the daemon's token from ~/.launchbay/token. JS has no file access here, so this asks the
  * shell. Output and exit can arrive before `spawn` resolves with the pid, so both are buffered by pid.
  */
-export function readToken(): Promise<string> {
+export interface ShellResult {
+  code: number;
+  stderr: string;
+  stdout: string;
+}
+
+/** Runs a shell command line to the end and collects its output. */
+export function runShell(command: string): Promise<ShellResult> {
   return new Promise((resolve, reject) => {
-    const output = new Map<number, string>();
+    const out = new Map<number, { stderr: string; stdout: string }>();
     const exits = new Map<number, number>();
     let pid: number | null = null;
 
@@ -177,27 +186,19 @@ export function readToken(): Promise<string> {
       }
       outputSub.remove();
       exitSub.remove();
-      // First line is the port, the rest the token.
-      const [portLine = '', token = ''] = (output.get(pid) ?? '').trim().split('\n');
-      port = Number(portLine) || port;
-      if (exits.get(pid) === 0 && token) {
-        resolve(token);
-      } else {
-        reject(new ApiError('no launchbay token yet; has `launchbay daemon` run?'));
-      }
+      const { stderr, stdout } = out.get(pid) ?? { stderr: '', stdout: '' };
+      resolve({ code: exits.get(pid) ?? -1, stderr, stdout });
     }
 
     const outputSub = addOutputListener((e) => {
-      if (e.stream === 'stdout') {
-        output.set(e.pid, (output.get(e.pid) ?? '') + e.data);
-      }
+      const seen = out.get(e.pid) ?? { stderr: '', stdout: '' };
+      out.set(e.pid, { ...seen, [e.stream]: seen[e.stream] + e.data });
     });
     const exitSub = addExitListener((e) => {
       exits.set(e.pid, e.code);
       settle();
     });
-    // The same LAUNCHBAY_PORT / LAUNCHBAY_HOME the CLI reads, so the app can follow a second daemon.
-    spawn({ command: 'echo "${LAUNCHBAY_PORT:-7717}"; cat "${LAUNCHBAY_HOME:-$HOME/.launchbay}/token"' }).then(
+    spawn({ command }).then(
       (started) => {
         pid = started;
         settle();
@@ -209,4 +210,32 @@ export function readToken(): Promise<string> {
       },
     );
   });
+}
+
+export async function readToken(): Promise<string> {
+  // The same LAUNCHBAY_PORT / LAUNCHBAY_HOME the CLI reads, so the app can follow a second daemon.
+  const { code, stdout } = await runShell('echo "${LAUNCHBAY_PORT:-7717}"; cat "${LAUNCHBAY_HOME:-$HOME/.launchbay}/token"');
+  // First line is the port, the rest the token.
+  const [portLine = '', token = ''] = stdout.trim().split('\n');
+  port = Number(portLine) || port;
+  if (code !== 0 || !token) {
+    throw new ApiError('no launchbay token yet; has `launchbay daemon` run?');
+  }
+  return token;
+}
+
+/** The launchbay CLI a packaged app carries (basalt.resources in app.json), if this is one. */
+export async function bundledCli(resources: string): Promise<string | null> {
+  const cli = `${resources}/bin/launchbay`;
+  const { code } = await runShell(`test -x ${shellQuote(cli)}`);
+  return code === 0 ? cli : null;
+}
+
+/**
+ * Runs `launchbay service install` from the user's own login shell, so the agent captures the
+ * PATH, JAVA_HOME and LAUNCHBAY_* their builds need; the app itself has macOS's bare GUI
+ * environment, which is why it can't start the daemon directly.
+ */
+export function installService(cli: string): Promise<ShellResult> {
+  return runShell(`exec "\${SHELL:-/bin/zsh}" -ilc '"$0" service install' ${shellQuote(cli)}`);
 }
