@@ -65,6 +65,6 @@ spctl --assess --type open --context context:primary-signature "$dmg"
 if $publish; then
   echo "==> publishing v$version"
   gh release create "v$version" "$dmg" --title "Launchbay $version" \
-    --notes "Download Launchbay-$version.dmg, open it and drag Launchbay to Applications. On first launch, press Set up the daemon. See https://launchbay-delta.vercel.app/docs/install."
+    --notes "Download Launchbay-$version.dmg, open it and drag Launchbay to Applications. On first launch, press Set up the daemon. See https://launchbay.build/docs/install."
 fi
 echo "==> done: $dmg"
