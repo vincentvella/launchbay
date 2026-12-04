@@ -271,10 +271,14 @@ pub fn run(a: BuildArgs) -> Result<PathBuf> {
     let pm = if js {
         let (pm, pm_dir) = PackageManager::detect(&app, &work)?;
         Some((pm, pm_dir))
+    } else if is_flutter(&app) {
+        step("pubspec.yaml: a Flutter app");
+        None
     } else {
         step("No package.json: a native project, so no JS install or prebuild");
         None
     };
+    let flutter = !js && is_flutter(&app);
     let hooks = match &pm {
         Some((pm, _)) => Hooks::read(&app, pm, &a.platform, &a.profile),
         None => Hooks::none(),
@@ -312,7 +316,9 @@ pub fn run(a: BuildArgs) -> Result<PathBuf> {
     // post-install, which is where EAS runs it too.
     // A native app is bare too: nothing to prebuild, so its own Podfile (if any) is installed.
     let ios = ios_root(&app);
-    if (bare || !js) && a.platform == "ios" && ios.join("Podfile").exists() {
+    if flutter {
+        flutter_prepare(&app, &a.platform, &profile, build_number, &env)?;
+    } else if (bare || !js) && a.platform == "ios" && ios.join("Podfile").exists() {
         step("pod install");
         sh(vec!["pod".into(), "install".into()], &ios, &env)?;
     }
@@ -325,9 +331,15 @@ pub fn run(a: BuildArgs) -> Result<PathBuf> {
     env.insert("CCACHE_STATSLOG".into(), ccache_log.display().to_string());
     let built = (|| -> Result<PathBuf> {
         Ok(match a.platform.as_str() {
+            "ios" if flutter && profile.simulator => flutter_simulator_app(&app, &out, &env)?,
             "ios" => {
                 let team = apple_team(&a.project, &a.profile);
-                build_ios(&app, &profile, &out, &env, build_number, &team)?
+                // Flutter's build number went into Generated.xcconfig in flutter_prepare.
+                let number = if flutter { None } else { build_number };
+                build_ios(&app, &profile, &out, &env, number, &team)?
+            }
+            "android" if flutter => {
+                build_flutter_android(&app, &a.project, &profile, &out, &env, build_number)?
             }
             "android" => build_android(&app, &a.project, &profile, &out, &env, build_number)?,
             "web" => {
@@ -1049,6 +1061,110 @@ fn upload_key(project: &Path) -> Result<Option<(String, UploadKey)>> {
 }
 
 /// Replaces the number on the first `versionCode N` line (Groovy DSL, as Expo's template writes it).
+/// A Flutter app: a pubspec.yaml that depends on the Flutter SDK.
+fn is_flutter(app: &Path) -> bool {
+    fs::read_to_string(app.join("pubspec.yaml")).is_ok_and(|p| {
+        p.lines()
+            .any(|l| l.trim_start().starts_with("sdk: flutter"))
+    })
+}
+
+/// `flutter pub get`, and for iOS `flutter build ios --config-only`, which writes
+/// Generated.xcconfig (with the build number) and installs the Pods, so the usual Xcode archive,
+/// signing and export can follow.
+fn flutter_prepare(
+    app: &Path,
+    platform: &str,
+    p: &Profile,
+    build_number: Option<u64>,
+    env: &HashMap<String, String>,
+) -> Result<()> {
+    step("flutter pub get");
+    sh(
+        ["flutter", "pub", "get"].map(String::from).to_vec(),
+        app,
+        env,
+    )?;
+    if platform == "ios" && !p.simulator {
+        let mut cmd = ["flutter", "build", "ios", "--config-only", "--release"]
+            .map(String::from)
+            .to_vec();
+        cmd.extend(build_number.map(|n| format!("--build-number={n}")));
+        step("flutter build ios --config-only");
+        sh(cmd, app, env)?;
+    }
+    Ok(())
+}
+
+/// A simulator build of a Flutter app: debug, the only mode Flutter builds for the simulator.
+fn flutter_simulator_app(app: &Path, out: &Path, env: &HashMap<String, String>) -> Result<PathBuf> {
+    step("flutter build ios --simulator");
+    sh(
+        ["flutter", "build", "ios", "--simulator", "--debug"]
+            .map(String::from)
+            .to_vec(),
+        app,
+        env,
+    )?;
+    let built = find_ext(&app.join("build/ios/iphonesimulator"), "app")?
+        .context("flutter produced no simulator .app")?;
+    let dest = out.join(built.file_name().unwrap());
+    sh(
+        vec![
+            "ditto".into(),
+            built.display().to_string(),
+            dest.display().to_string(),
+        ],
+        app,
+        env,
+    )?;
+    Ok(dest)
+}
+
+/// `flutter build appbundle` (or `apk`), signed with the same upload key as other Android builds:
+/// Flutter runs Gradle, which reads Android Studio's injected-signing properties from the env.
+fn build_flutter_android(
+    app: &Path,
+    project: &Path,
+    p: &Profile,
+    out: &Path,
+    env: &HashMap<String, String>,
+    build_number: Option<u64>,
+) -> Result<PathBuf> {
+    let mut env = env.clone();
+    match upload_key(project)? {
+        Some((source, key)) => {
+            println!("signing with the upload key from {source}");
+            for (k, v) in key {
+                env.insert(
+                    format!("ORG_GRADLE_PROJECT_android.injected.signing.{k}"),
+                    v,
+                );
+            }
+        }
+        None => println!(
+            "note: no credentials.json with an android keystore and no LAUNCHBAY_ANDROID_KEYSTORE, so \
+             this is signed with the project's own release config (Flutter's template uses the debug key)"
+        ),
+    }
+    let (kind, ext, dir) = if p.apk {
+        ("apk", "apk", "build/app/outputs/flutter-apk")
+    } else {
+        ("appbundle", "aab", "build/app/outputs/bundle/release")
+    };
+    let mut cmd = ["flutter", "build", kind, "--release"]
+        .map(String::from)
+        .to_vec();
+    cmd.extend(build_number.map(|n| format!("--build-number={n}")));
+    step(&format!("flutter build {kind}"));
+    sh(cmd, app, &env)?;
+    let built = newest_with_ext(&app.join(dir), ext)?
+        .with_context(|| format!("flutter produced no .{ext} in {dir}"))?;
+    let dest = out.join(built.file_name().unwrap());
+    fs::copy(&built, &dest)?;
+    Ok(dest)
+}
+
 /// The Gradle project: `android/` in an Expo or React Native app, else the app itself when
 /// `gradlew` sits at its root (a native Android app).
 fn android_root(app: &Path) -> PathBuf {
@@ -1785,6 +1901,24 @@ android = { track = "beta", serviceAccountKeyPath = "play.json" }
         // Before prebuild there is no ios/ at all: still ios/, which prebuild will make.
         let fresh = crate::submit::tests::tempdir::Dir::new();
         assert_eq!(ios_root(&fresh.0), fresh.0.join("ios"));
+    }
+
+    #[test]
+    fn a_flutter_app_is_a_pubspec_on_the_flutter_sdk() {
+        let app = crate::submit::tests::tempdir::Dir::new();
+        assert!(!is_flutter(&app.0));
+        fs::write(
+            app.0.join("pubspec.yaml"),
+            "name: cli_tool\ndependencies:\n  args: ^2.0.0\n",
+        )
+        .unwrap();
+        assert!(!is_flutter(&app.0), "a plain Dart package isn't");
+        fs::write(
+            app.0.join("pubspec.yaml"),
+            "name: app\ndependencies:\n  flutter:\n    sdk: flutter\n",
+        )
+        .unwrap();
+        assert!(is_flutter(&app.0));
     }
 
     #[test]

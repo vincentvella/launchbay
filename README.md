@@ -112,6 +112,19 @@ packages. The scheme is the profile's `ios.scheme`, else the one named after the
 export methods, `autoIncrement` (`agvtool`, so the project needs `VERSIONING_SYSTEM =
 apple-generic`) and uploads work as for Expo apps. Keep its settings in `launchbay.toml`.
 
+### Flutter apps
+
+An app with a `pubspec.yaml` on the Flutter SDK is built with `flutter` (which must be on the
+daemon's PATH: rerun `launchbay service install` after installing it). Every build runs `flutter
+pub get`. Android is `flutter build appbundle` (or `apk` with `--apk`), signed with the same upload
+key as other Android builds; Flutter's own bundle step needs the Android SDK's command-line tools.
+iOS runs `flutter build ios --config-only`, then the usual archive, signing and export of
+`ios/Runner`; `--simulator` is `flutter build ios --simulator`, a debug build, the only kind Flutter
+makes for the simulator. With `autoIncrement` the store's next number goes in as
+`--build-number`. Settings live in `launchbay.toml`; uploads and promotes work as for any app (set
+`ascAppId` for iOS, since there's no app.json; Android's package comes from
+`app/build.gradle(.kts)`).
+
 ### Settings without eas.json
 
 An app without Expo can keep the same settings in `launchbay.toml` at its root: the same
