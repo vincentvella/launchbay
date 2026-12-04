@@ -74,7 +74,8 @@ A build fails at once if the volume holding `~/.launchbay` has less than 10 GB f
 running out partway through Xcode or Gradle; `launchbay prune` frees old artifacts and logs.
 
 From an eas.json profile it reads `extends`, `env`, `distribution`, `developmentClient` and
-`ios.enterpriseProvisioning` (which pick the export method, above), `autoIncrement`, `ios.simulator`, `ios.buildConfiguration`, `ios.scheme`,
+`ios.enterpriseProvisioning` (which pick the export method, above), `autoIncrement`, `channel` (the
+EAS Update channel, set as expo-updates' `expo-channel-name` header, as EAS does), `ios.simulator`, `ios.buildConfiguration`, `ios.scheme`,
 `android.buildType` and `android.gradleCommand`. As on EAS, a `developmentClient` profile builds
 Debug (`ios.buildConfiguration` `Debug`, `gradleCommand` `:app:assembleDebug`) unless it sets those
 itself, which is what turns its dev launcher on. Everything else is ignored for now. Builds run
