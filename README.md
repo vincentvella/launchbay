@@ -1,6 +1,6 @@
 # launchbay
 
-Docs: https://launchbay-delta.vercel.app
+Docs: https://launchbay.build
 
 A local build and store-upload queue for Expo / React Native apps. A daemon runs jobs with a
 per-lane concurrency limit (bays), so one iOS build runs at a time while Android builds run

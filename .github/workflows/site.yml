@@ -46,11 +46,11 @@ jobs:
       - name: Deploy (prebuilt)
         run: vercel deploy --prebuilt --prod --token="${{ secrets.VERCEL_TOKEN }}" | tee url.txt
 
-      # The production alias (launchbay.vercel.app was taken); deployment URLs sit behind Vercel login.
+      # The production domain; deployment URLs sit behind Vercel login.
       - name: Check it is up
         run: |
           for path in / /docs/intro /docs/settings /icon.png; do
-            code=$(curl -s -o /dev/null -w '%{http_code}' "https://launchbay-delta.vercel.app$path")
+            code=$(curl -s -o /dev/null -w '%{http_code}' "https://launchbay.build$path")
             echo "$path $code"
             [ "$code" = 200 ] || exit 1
           done
