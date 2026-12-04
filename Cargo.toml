@@ -2,6 +2,7 @@
 name = "launchbay"
 version = "0.1.0"
 edition = "2024"
+license = "MIT"
 rust-version = "1.89"
 description = "Local build and store-upload queue for Expo / React Native apps"
 

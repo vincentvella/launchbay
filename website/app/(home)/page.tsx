@@ -36,10 +36,10 @@ export default function Home() {
             Get started
           </Link>
           <a
-            href={releasesUrl}
+            href={`${releasesUrl}/latest`}
             className="rounded-md border px-4 py-2 font-medium"
           >
-            Releases
+            Download for macOS
           </a>
         </div>
       </section>
