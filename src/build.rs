@@ -236,6 +236,10 @@ pub fn run(a: BuildArgs) -> Result<PathBuf> {
     let app = work.join(&rel);
 
     let mut env = profile.env.clone();
+    // Secrets fill in what the profile's env doesn't set.
+    for (name, value) in crate::secrets::values(&home, &a.project)? {
+        env.entry(name).or_insert(value);
+    }
     env.insert("CI".into(), "1".into());
     // Lets an app config leave dev-only plugins out; EAS_BUILD did that on EAS.
     env.insert("EXPO_RELEASE".into(), "1".into());

@@ -4,6 +4,7 @@ mod db;
 mod listing;
 mod prune;
 mod screenshots;
+mod secrets;
 mod service;
 #[cfg(test)]
 mod settings_doc;
@@ -46,6 +47,28 @@ enum ServiceAction {
     },
     /// Stop and remove the agent
     Uninstall,
+}
+
+#[derive(Subcommand)]
+enum SecretAction {
+    /// Store a secret; the value is read from stdin (typed without echo at a terminal)
+    Set {
+        name: String,
+        /// The app's directory (defaults to the current one)
+        #[arg(long)]
+        project: Option<PathBuf>,
+    },
+    /// List the app's secret names (never their values)
+    Ls {
+        #[arg(long)]
+        project: Option<PathBuf>,
+    },
+    /// Delete a secret
+    Rm {
+        name: String,
+        #[arg(long)]
+        project: Option<PathBuf>,
+    },
 }
 
 #[derive(Subcommand)]
@@ -101,6 +124,12 @@ enum Cmd {
         /// Newest successful builds to keep per project and platform, however old
         #[arg(long, default_value_t = 3)]
         keep: usize,
+    },
+    /// Build secrets kept out of git: per-app values in the login keychain, set as environment
+    /// variables in that app's builds
+    Secret {
+        #[command(subcommand)]
+        action: SecretAction,
     },
     /// Run the daemon as a launchd agent (at login, restarted if it dies)
     Service {
@@ -299,6 +328,32 @@ fn main() -> Result<()> {
                     keep: keep_builds,
                 }),
             ))
+        }
+        Cmd::Secret { action } => {
+            let here = |p: Option<PathBuf>| p.map_or_else(std::env::current_dir, Ok);
+            match action {
+                SecretAction::Set { name, project } => {
+                    if !secrets::valid_name(&name) {
+                        anyhow::bail!("{name:?} isn't an environment variable name");
+                    }
+                    let project = here(project)?;
+                    secrets::set(&home(), &project, &name, &secrets::read_value()?)?;
+                    println!(
+                        "stored {name}; builds of {} get it from the next one",
+                        project.display()
+                    );
+                    Ok(())
+                }
+                SecretAction::Ls { project } => {
+                    for name in secrets::names(&home(), &here(project)?)? {
+                        println!("{name}");
+                    }
+                    Ok(())
+                }
+                SecretAction::Rm { name, project } => {
+                    secrets::remove(&home(), &here(project)?, &name)
+                }
+            }
         }
         Cmd::Service { action } => match action {
             ServiceAction::Install { daemon_args } => service::install(&home(), &daemon_args),

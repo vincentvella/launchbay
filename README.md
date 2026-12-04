@@ -87,6 +87,12 @@ no answer) is retried after 5, 15 and 45 seconds; anything else, or a hiccup tha
 fails the build with the store's error rather than building with a number the store would reject.
 Turn `autoIncrement` off to build with the project's own number.
 
+Secrets that can't be committed (ignored files such as `.env.local` aren't copied) go in the
+keychain: `launchbay secret set NAME` in the app's folder reads the value from stdin, and every
+build of that app gets it as an environment variable (the profile's `env` wins on a clash).
+`launchbay secret ls` lists the names, `rm` deletes one. Only names are written to disk
+(`~/.launchbay/secrets.json`).
+
 ### Settings without eas.json
 
 An app without Expo can keep the same settings in `launchbay.toml` at its root: the same
