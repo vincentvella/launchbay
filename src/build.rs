@@ -310,9 +310,11 @@ pub fn run(a: BuildArgs) -> Result<PathBuf> {
     }
     // Prebuild runs pod install itself; a bare project's Pods are installed here, before
     // post-install, which is where EAS runs it too.
-    if bare && a.platform == "ios" && app.join("ios/Podfile").exists() {
+    // A native app is bare too: nothing to prebuild, so its own Podfile (if any) is installed.
+    let ios = ios_root(&app);
+    if (bare || !js) && a.platform == "ios" && ios.join("Podfile").exists() {
         step("pod install");
-        sh(vec!["pod".into(), "install".into()], &app.join("ios"), &env)?;
+        sh(vec!["pod".into(), "install".into()], &ios, &env)?;
     }
     hooks.run("eas-build-post-install", &env)?;
 
@@ -659,18 +661,26 @@ fn build_ios(
     build_number: Option<u64>,
     team: &str,
 ) -> Result<PathBuf> {
-    let ios = app.join("ios");
-    let workspace = find_ext(&ios, "xcworkspace")?.context("no .xcworkspace in ios/")?;
+    let ios = ios_root(app);
+    // A workspace when there is one (CocoaPods makes one), else the project (Swift packages only).
+    let (flag, container) = match find_ext(&ios, "xcworkspace")? {
+        Some(w) => ("-workspace", w),
+        None => (
+            "-project",
+            find_ext(&ios, "xcodeproj")?
+                .with_context(|| format!("no .xcworkspace or .xcodeproj in {}", ios.display()))?,
+        ),
+    };
     let scheme = match &p.scheme {
         Some(s) => s.clone(),
-        None => default_scheme(&workspace)?,
+        None => default_scheme(flag, &container)?,
     };
     let config = p.configuration.clone().unwrap_or_else(|| "Release".into());
     let build = app.join("build");
-    let ws = workspace.to_string_lossy().into_owned();
+    let ws = container.to_string_lossy().into_owned();
     let mut xc = vec![
         "xcodebuild",
-        "-workspace",
+        flag,
         &ws,
         "-scheme",
         &scheme,
@@ -727,7 +737,8 @@ fn build_ios(
             env,
         )?;
     }
-    let xcodeproj = find_ext(&ios, "xcodeproj")?.context("no .xcodeproj in ios/")?;
+    let xcodeproj = find_ext(&ios, "xcodeproj")?
+        .with_context(|| format!("no .xcodeproj in {}", ios.display()))?;
     let kind = p.ios_export.kind();
     step(&format!(
         "Signing every target with an installed {kind} profile"
@@ -831,21 +842,34 @@ fn export_options(method: &str, signing: &Value) -> Result<String> {
     ))
 }
 
-fn default_scheme(workspace: &Path) -> Result<String> {
+/// The Xcode project's folder: `ios/` in an Expo or React Native app, else the app itself when
+/// its `.xcodeproj` sits at the root (a native iOS app).
+fn ios_root(app: &Path) -> PathBuf {
+    let rn = app.join("ios");
+    let has_project = |d: &Path| find_ext(d, "xcodeproj").ok().flatten().is_some();
+    if !has_project(&rn) && has_project(app) {
+        app.to_path_buf()
+    } else {
+        rn
+    }
+}
+
+fn default_scheme(flag: &str, container: &Path) -> Result<String> {
     let out = capture(
         Command::new("xcodebuild")
-            .args(["-list", "-json", "-workspace"])
-            .arg(workspace),
+            .args(["-list", "-json", flag])
+            .arg(container),
     )?;
     let json: Value = serde_json::from_str(&out).context("parsing xcodebuild -list")?;
-    let schemes: Vec<&str> = json["workspace"]["schemes"]
+    let key = flag.trim_start_matches('-');
+    let schemes: Vec<&str> = json[key]["schemes"]
         .as_array()
         .into_iter()
         .flatten()
         .filter_map(|s| s.as_str())
         .collect();
     // Pods schemes come along with the workspace; the app scheme matches the project file's name.
-    let project = find_ext(workspace.parent().unwrap(), "xcodeproj")?
+    let project = find_ext(container.parent().unwrap(), "xcodeproj")?
         .and_then(|p| p.file_stem().map(|s| s.to_string_lossy().into_owned()));
     project
         .filter(|name| schemes.contains(&name.as_str()))
@@ -1748,6 +1772,19 @@ android = { track = "beta", serviceAccountKeyPath = "play.json" }
             gradle_application_id(&rn.0).as_deref(),
             Some("com.example.rn")
         );
+    }
+
+    #[test]
+    fn the_xcode_project_is_in_ios_or_at_a_native_apps_root() {
+        let native = crate::submit::tests::tempdir::Dir::new();
+        fs::create_dir_all(native.0.join("Sample.xcodeproj")).unwrap();
+        assert_eq!(ios_root(&native.0), native.0);
+        let rn = crate::submit::tests::tempdir::Dir::new();
+        fs::create_dir_all(rn.0.join("ios/App.xcodeproj")).unwrap();
+        assert_eq!(ios_root(&rn.0), rn.0.join("ios"));
+        // Before prebuild there is no ios/ at all: still ios/, which prebuild will make.
+        let fresh = crate::submit::tests::tempdir::Dir::new();
+        assert_eq!(ios_root(&fresh.0), fresh.0.join("ios"));
     }
 
     #[test]

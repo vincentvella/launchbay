@@ -103,6 +103,15 @@ install, prebuild or hooks, just Gradle (`:app:bundleRelease`, or `:app:assemble
 Expo apps; the Play package name comes from the submit profile's `applicationId`, else app.json,
 else `applicationId` in `app/build.gradle(.kts)`.
 
+### Native iOS apps
+
+An app with no `package.json` and its `.xcodeproj` at the root is built as a native iOS app: no
+JS install, prebuild or hooks. Its own `Podfile`, if any, is installed; a project without one
+(Swift packages only) builds with `-project` instead of `-workspace`, and Xcode resolves its
+packages. The scheme is the profile's `ios.scheme`, else the one named after the project. Signing,
+export methods, `autoIncrement` (`agvtool`, so the project needs `VERSIONING_SYSTEM =
+apple-generic`) and uploads work as for Expo apps. Keep its settings in `launchbay.toml`.
+
 ### Settings without eas.json
 
 An app without Expo can keep the same settings in `launchbay.toml` at its root: the same
