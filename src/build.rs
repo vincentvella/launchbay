@@ -17,6 +17,8 @@ pub struct BuildArgs {
     pub project: PathBuf,
     pub simulator: bool,
     pub apk: bool,
+    /// Build this tag, branch or commit (its committed files) instead of the working tree.
+    pub git_ref: Option<String>,
 }
 
 /// The subset of an eas.json build profile launchbay honours.
@@ -228,12 +230,33 @@ pub fn run(a: BuildArgs) -> Result<PathBuf> {
         .to_path_buf();
     let slot = Workdir::claim(&home.join("work"), &repo, &a.platform)?;
     let work = slot.path.clone();
-    step(&format!(
-        "Copying {} (tracked + unignored files)",
-        repo.display()
-    ));
-    copy_tree(&repo, &work)?;
+    match &a.git_ref {
+        Some(r) => {
+            let commit = resolve_ref(&repo, r)?;
+            step(&format!(
+                "Exporting {r} ({}) from git",
+                &commit[..commit.len().min(12)]
+            ));
+            copy_ref(&repo, &commit, &work)?;
+        }
+        None => {
+            step(&format!(
+                "Copying {} (tracked + unignored files)",
+                repo.display()
+            ));
+            copy_tree(&repo, &work)?;
+        }
+    }
     let app = work.join(&rel);
+    // A ref's own settings, not today's working tree's.
+    if a.git_ref.is_some() {
+        let raw = load_section(&app, "build", &a.profile)?;
+        profile = Profile {
+            simulator: profile.simulator,
+            apk: profile.apk,
+            ..profile_from(&raw)?
+        };
+    }
 
     let mut env = profile.env.clone();
     // Secrets fill in what the profile's env doesn't set.
@@ -1142,6 +1165,42 @@ impl Drop for Workdir {
     }
 }
 
+/// The commit `r` names in `repo`, or an error saying it names none.
+pub fn resolve_ref(repo: &Path, r: &str) -> Result<String> {
+    let out = Command::new("git")
+        .args([
+            "rev-parse",
+            "--verify",
+            "--quiet",
+            &format!("{r}^{{commit}}"),
+        ])
+        .current_dir(repo)
+        .output()?;
+    if !out.status.success() {
+        bail!("{r:?} isn't a tag, branch or commit in {}", repo.display());
+    }
+    Ok(String::from_utf8(out.stdout)?.trim().to_string())
+}
+
+/// A commit's files, as `git archive` has them, into `dst`.
+fn copy_ref(repo: &Path, commit: &str, dst: &Path) -> Result<()> {
+    fs::create_dir_all(dst)?;
+    let mut archive = Command::new("git")
+        .args(["archive", "--format=tar", commit])
+        .current_dir(repo)
+        .stdout(std::process::Stdio::piped())
+        .spawn()?;
+    let untar = Command::new("tar")
+        .args(["-x", "-C"])
+        .arg(dst)
+        .stdin(archive.stdout.take().context("no git archive output")?)
+        .status()?;
+    if !archive.wait()?.success() || !untar.success() {
+        bail!("could not export {commit} from {}", repo.display());
+    }
+    Ok(())
+}
+
 fn copy_tree(repo: &Path, dst: &Path) -> Result<()> {
     let out = Command::new("git")
         .args([
@@ -1381,6 +1440,49 @@ android = { track = "beta", serviceAccountKeyPath = "play.json" }
         assert_eq!(twice.matches(ANDROID_HEADERS_KEY).count(), 1);
         assert!(twice.contains("beta") && !twice.contains("production"));
         assert_eq!(with_channel_header("<manifest/>", header), None);
+    }
+
+    #[test]
+    fn a_ref_builds_from_its_commit_not_the_working_tree() {
+        let (repo, dst) = (
+            crate::submit::tests::tempdir::Dir::new(),
+            crate::submit::tests::tempdir::Dir::new(),
+        );
+        let git = |args: &[&str]| {
+            let ok = Command::new("git")
+                .args(args)
+                .current_dir(&repo.0)
+                .env("GIT_AUTHOR_NAME", "t")
+                .env("GIT_AUTHOR_EMAIL", "t@example.com")
+                .env("GIT_COMMITTER_NAME", "t")
+                .env("GIT_COMMITTER_EMAIL", "t@example.com")
+                .status()
+                .unwrap()
+                .success();
+            assert!(ok, "git {args:?}");
+        };
+        git(&["init", "-q"]);
+        fs::write(
+            repo.0.join("eas.json"),
+            r#"{"build":{"production":{"env":{"V":"1"}}}}"#,
+        )
+        .unwrap();
+        git(&["add", "."]);
+        git(&["commit", "-q", "-m", "one"]);
+        git(&["tag", "v1"]);
+        fs::write(
+            repo.0.join("eas.json"),
+            r#"{"build":{"production":{"env":{"V":"2"}}}}"#,
+        )
+        .unwrap();
+        fs::write(repo.0.join("scratch.txt"), "uncommitted").unwrap();
+
+        let commit = resolve_ref(&repo.0, "v1").unwrap();
+        assert_eq!(commit.len(), 40);
+        copy_ref(&repo.0, &commit, &dst.0).unwrap();
+        assert_eq!(load_profile(&dst.0, "production").unwrap().env["V"], "1");
+        assert!(!dst.0.join("scratch.txt").exists());
+        assert!(resolve_ref(&repo.0, "v9").is_err());
     }
 
     #[test]

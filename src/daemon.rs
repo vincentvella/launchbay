@@ -100,6 +100,7 @@ pub async fn run(
         tokio::spawn(watch_adopted(d.clone(), id, pid));
     }
     tokio::spawn(scheduler(d.clone()));
+    tokio::spawn(tag_loop(d.clone()));
     if let Some(policy) = d.prune {
         tokio::spawn(prune_loop(d.clone(), policy));
     }
@@ -255,6 +256,36 @@ fn prune_now(d: &S, policy: crate::prune::Policy) -> Result<crate::prune::Summar
     s.blobs = blobs.blobs;
     s.bytes += blobs.bytes;
     Ok(s)
+}
+
+/// At start, then every 5 minutes: new tags that `launchbay tags watch` patterns match get a build.
+async fn tag_loop(d: S) {
+    loop {
+        let d2 = d.clone();
+        let _ = tokio::task::spawn_blocking(move || {
+            crate::tags::poll(&d2.home, |w, tag| {
+                queue_builds(
+                    &d2,
+                    NewBuild {
+                        platform: w.platform.clone(),
+                        profile: Some(w.profile.clone()),
+                        project: w.project.clone(),
+                        simulator: false,
+                        apk: false,
+                        submit: w.submit,
+                        notes: None,
+                        notes_language: None,
+                        at: None,
+                        git_ref: Some(tag.to_string()),
+                    },
+                )
+                .map(|_| ())
+                .map_err(|(_, msg)| anyhow::anyhow!(msg))
+            })
+        })
+        .await;
+        tokio::time::sleep(Duration::from_secs(300)).await;
+    }
 }
 
 /// At start, then every 6 hours.
@@ -502,11 +533,17 @@ struct NewBuild {
     notes: Option<String>,
     notes_language: Option<String>,
     at: Option<String>,
+    /// Build this tag, branch or commit instead of the working tree.
+    git_ref: Option<String>,
 }
 
 /// Queues one build job per platform, each on its platform's lane. Profiles are checked here so
 /// a typo fails now rather than minutes into the job.
 async fn builds(State(d): State<S>, Json(b): Json<NewBuild>) -> ApiResult<Json<Vec<Job>>> {
+    queue_builds(&d, b).map(Json)
+}
+
+fn queue_builds(d: &S, b: NewBuild) -> ApiResult<Vec<Job>> {
     let profile = b.profile.unwrap_or_else(|| "production".into());
     let project = std::fs::canonicalize(&b.project)
         .map_err(|e| bad(format!("project {:?}: {e}", b.project)))?;
@@ -531,6 +568,9 @@ async fn builds(State(d): State<S>, Json(b): Json<NewBuild>) -> ApiResult<Json<V
     let notes = notes_args(b.notes, b.notes_language)?;
     if !notes.is_empty() && !b.submit {
         return Err(bad("release notes are for the upload; add --submit"));
+    }
+    if let Some(r) = &b.git_ref {
+        crate::build::resolve_ref(&project, r).map_err(|e| bad(format!("{e:#}")))?;
     }
     let at = parse_at(b.at.as_deref())?;
     let (exe, project) = (exe()?, project.to_string_lossy().into_owned());
@@ -558,9 +598,12 @@ async fn builds(State(d): State<S>, Json(b): Json<NewBuild>) -> ApiResult<Json<V
             cmd.push("--submit".into());
             cmd.extend(notes.iter().cloned());
         }
-        jobs.push(insert_job(&d, p, &cmd, &project, at)?);
+        if let Some(r) = &b.git_ref {
+            cmd.extend(["--git-ref".into(), r.clone()]);
+        }
+        jobs.push(insert_job(d, p, &cmd, &project, at)?);
     }
-    Ok(Json(jobs))
+    Ok(jobs)
 }
 
 #[derive(Deserialize)]
