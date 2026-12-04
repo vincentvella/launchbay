@@ -1,0 +1,56 @@
+name: Deploy site
+
+# Deploys the docs site when you start it (Actions > Deploy site > Run workflow, or
+# `gh workflow run site.yml`), never on push. The site is built on this runner and uploaded
+# prebuilt, so Vercel does no building and spends no build minutes. Same shape as Basalt's.
+#
+# website/vercel.json turns Vercel's git deploys off, so a push deploys nothing by itself.
+#
+# Needs a repository secret VERCEL_TOKEN, a Vercel token for the team below. The ids are not
+# secret: they name the project, they don't open it.
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: site
+  cancel-in-progress: false
+
+env:
+  VERCEL_ORG_ID: team_oA6YWL07AOthV0zIiIufrhSI
+  VERCEL_PROJECT_ID: prj_gT44Th2WuWguMhi8a08LGvLTtrHy
+
+jobs:
+  deploy:
+    name: deploy
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+      - uses: oven-sh/setup-bun@v2
+
+      - name: Vercel CLI
+        run: bun add --global vercel@latest
+
+      # From the repository root: the project's Root Directory is `website`, and `vercel build`
+      # applies it. `vercel build` runs the install itself (bun, from website/bun.lock).
+      - name: Pull project settings
+        run: vercel pull --yes --environment=production --token="${{ secrets.VERCEL_TOKEN }}"
+
+      - name: Build
+        run: vercel build --prod --token="${{ secrets.VERCEL_TOKEN }}"
+
+      - name: Deploy (prebuilt)
+        run: vercel deploy --prebuilt --prod --token="${{ secrets.VERCEL_TOKEN }}" | tee url.txt
+
+      # The production alias (launchbay.vercel.app was taken); deployment URLs sit behind Vercel login.
+      - name: Check it is up
+        run: |
+          for path in / /docs/intro /docs/settings /icon.png; do
+            code=$(curl -s -o /dev/null -w '%{http_code}' "https://launchbay-delta.vercel.app$path")
+            echo "$path $code"
+            [ "$code" = 200 ] || exit 1
+          done
