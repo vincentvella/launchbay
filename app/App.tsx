@@ -1,10 +1,11 @@
 import './global.css';
 
-import { windowControl } from 'basalt-core';
+import { resourcePath, windowControl } from 'basalt-core';
 import { useEffect, useState } from 'react';
 import { Text, View } from 'react-native';
 
 import type { Job } from './src/api';
+import { bundledCli, installService } from './src/api';
 import { Button } from './src/components/Button';
 import { HistoryView } from './src/components/HistoryView';
 import { JobDetail } from './src/components/JobDetail';
@@ -13,6 +14,7 @@ import { ListingsView } from './src/components/ListingsView';
 import { NewBuildForm } from './src/components/NewBuildForm';
 import type { Connection } from './src/useDaemon';
 import { useDaemon } from './src/useDaemon';
+import { shellQuote } from './src/shell';
 
 const CONNECTION_LABEL: Record<Connection, string> = {
   connecting: 'connecting…',
@@ -30,14 +32,55 @@ function useNow(): number {
 }
 
 function DaemonDown() {
+  const [cli, setCli] = useState<string | null>(null);
+  const [installing, setInstalling] = useState(false);
+  const [error, setError] = useState<string | null>(null);
+
+  useEffect(() => {
+    bundledCli(resourcePath()).then(setCli, () => setCli(null));
+  }, []);
+
+  async function install(path: string): Promise<void> {
+    setInstalling(true);
+    setError(null);
+    try {
+      const result = await installService(path);
+      // On success the daemon starts and this screen goes away when the app reconnects.
+      if (result.code !== 0) {
+        setError((result.stderr || result.stdout).trim() || `exited with ${result.code}`);
+      }
+    } catch (e) {
+      setError(e instanceof Error ? e.message : String(e));
+    } finally {
+      setInstalling(false);
+    }
+  }
+
   return (
-    <View className="flex-1 items-center justify-center gap-2">
+    <View className="flex-1 items-center justify-center gap-3 px-8">
       <Text className="text-[15px] font-semibold text-stone-900 dark:text-stone-100">
         The launchbay daemon isn&apos;t running
       </Text>
-      <Text className="text-stone-500 dark:text-stone-400">
-        Run `launchbay service install` once to keep it running, or `launchbay daemon`. This window reconnects on its own.
-      </Text>
+      {cli ? (
+        <>
+          <Text className="max-w-[560px] text-center text-stone-500 dark:text-stone-400">
+            Set it up once and it runs at login, restarting if it stops. It takes PATH, JAVA_HOME,
+            ANDROID_HOME and your LAUNCHBAY_* settings from your login shell, so builds see the same
+            tools your terminal does. Move Launchbay to Applications first: the daemon runs from
+            inside the app.
+          </Text>
+          <Button disabled={installing} label={installing ? 'Setting up…' : 'Set up the daemon'} onPress={() => install(cli)} primary />
+          {error ? <Text className="max-w-[560px] text-red-700 dark:text-red-400">{error}</Text> : null}
+          <Text className="mt-4 text-stone-500 dark:text-stone-400">To use launchbay in a terminal too:</Text>
+          <Text selectable className="font-mono text-[12px] text-stone-700 dark:text-stone-300">
+            sudo mkdir -p /usr/local/bin && sudo ln -sf {shellQuote(cli)} /usr/local/bin/launchbay
+          </Text>
+        </>
+      ) : (
+        <Text className="text-stone-500 dark:text-stone-400">
+          Run `launchbay service install` once to keep it running, or `launchbay daemon`. This window reconnects on its own.
+        </Text>
+      )}
     </View>
   );
 }
