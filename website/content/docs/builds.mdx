@@ -38,6 +38,14 @@ Each build job:
    project's own release config, which for the Expo template is the debug key.
 5. Copies the artifact to `~/.launchbay/artifacts/<job>/`; the workdir is deleted when the build ends.
 
+Like EAS, a build runs the app's `package.json` lifecycle scripts if it has them:
+`eas-build-pre-install` before step 2, `eas-build-post-install` after steps 2 and 3, then
+`eas-build-on-success` or `eas-build-on-error` after step 4, and `eas-build-on-complete` last, with
+`EAS_BUILD_STATUS` set to `finished` or `errored`. Each gets `EAS_BUILD_PLATFORM` and
+`EAS_BUILD_PROFILE`, and runs through the app's package manager (`bun run`, `npm run`, ...). A
+failing hook fails the build, except one that runs after the build already failed: its error is
+logged and the build's own error stands.
+
 Since every job starts from a fresh copy, Android builds use Gradle's local build cache
 (`--build-cache`) and, when `ccache` is on the daemon's PATH, ccache for the native CMake builds
 (`brew install ccache`). For Helm, that took a warm Android build from 184s to 74s, with every
