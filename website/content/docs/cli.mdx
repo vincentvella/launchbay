@@ -56,6 +56,16 @@ Times for `--at`: `+10m`, `+2h`, `21:30`, `"2026-11-20 21:30"` or RFC 3339.
 `launchbay screenshots [--platform ios|android|all] [--locale en-US] [--project DIR] [--at T]`.
 See [Store screenshots](/docs/screenshots).
 
+## Secrets
+
+| Command | What it does |
+|---|---|
+| `launchbay secret set NAME [--project DIR]` | Store a build secret in the keychain; the value comes from stdin. |
+| `launchbay secret ls [--project DIR]` | The app's secret names. |
+| `launchbay secret rm NAME [--project DIR]` | Delete one. |
+
+See [Settings](/docs/settings#secrets).
+
 ## Daemon
 
 | Command | What it does |

@@ -113,6 +113,23 @@ The daemon reads these, and they win over the file. `launchbay service install` 
 | `LAUNCHBAY_HOME` | Where state lives, default `~/.launchbay`. |
 | `LAUNCHBAY_PORT` | Daemon port on 127.0.0.1, default 7717. |
 
+## Secrets
+
+Values that can't go in git, such as a Sentry auth token, live in your login keychain instead, one
+set per app. Every build of that app gets them as environment variables, filling in anything the
+profile's `env` doesn't set.
+
+```bash
+launchbay secret set SENTRY_AUTH_TOKEN          # prompts for the value without echoing it
+pbpaste | launchbay secret set SENTRY_AUTH_TOKEN # or pipe it in
+launchbay secret ls                             # names only, never values
+launchbay secret rm SENTRY_AUTH_TOKEN
+```
+
+Run them in the app's folder, or pass `--project DIR`. A value is stored as a keychain item
+(service `launchbay`) and handed to `security` on stdin, so it never shows in a process list;
+only the names are written to disk, in `~/.launchbay/secrets.json`. Values are text.
+
 ## credentials.json
 
 Android builds sign with the upload key from the app's `credentials.json`, the layout
