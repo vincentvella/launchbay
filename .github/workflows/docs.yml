@@ -1,7 +1,7 @@
 name: Docs
 
-# Builds the docs site on any change to it, so a broken link, a sidebar naming a missing page or
-# MDX that doesn't parse fails the commit that caused it. It never deploys: that is site.yml.
+# Lints (Biome) and builds the docs site on any change to it, so a broken link, a sidebar naming a
+# missing page or MDX that doesn't parse fails the commit that caused it. It never deploys: that is site.yml.
 
 on:
   push:
@@ -26,5 +26,6 @@ jobs:
       - uses: actions/checkout@v4
       - uses: oven-sh/setup-bun@v2
       - run: bun install --frozen-lockfile
+      - run: bun run lint
       - run: bun run build
       - run: bun run typecheck

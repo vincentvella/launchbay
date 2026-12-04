@@ -17,6 +17,18 @@ jobs:
       # The queue end to end against a real daemon; needs jq and curl, which the runner has.
       - run: scripts/e2e.sh
 
+  # The macOS-only paths (keychain secrets, plutil, the iOS signing script's callers,
+  # notifications) never run on Linux. fmt and clippy above are platform-independent enough; this
+  # runs the tests and the queue end to end on a Mac.
+  macos:
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - run: cargo test
+      - run: scripts/e2e.sh
+
   app:
     runs-on: ubuntu-latest
     defaults:
