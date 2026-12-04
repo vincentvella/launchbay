@@ -151,6 +151,7 @@ pub fn run(a: Args) -> Result<()> {
             project: a.project.clone(),
             simulator: platform == "ios",
             apk: platform == "android",
+            git_ref: None,
         })
     };
     let mut captured: BTreeMap<String, Vec<PathBuf>> = BTreeMap::new();

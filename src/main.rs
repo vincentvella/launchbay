@@ -10,6 +10,7 @@ mod service;
 mod settings_doc;
 mod submit;
 mod supervise;
+mod tags;
 
 use anyhow::{Context, Result, bail};
 use chrono::{DateTime, Local, NaiveDateTime, NaiveTime, TimeZone};
@@ -47,6 +48,36 @@ enum ServiceAction {
     },
     /// Stop and remove the agent
     Uninstall,
+}
+
+#[derive(Subcommand)]
+enum TagsAction {
+    /// Build each new tag matching a pattern; tags that exist now count as already built
+    Watch {
+        /// git's tag glob
+        #[arg(long, default_value = "v*")]
+        pattern: String,
+        #[arg(long, value_parser = ["ios", "android", "all"], default_value = "all")]
+        platform: String,
+        /// Build profile from launchbay.toml or eas.json (the tag's own copy)
+        #[arg(long, default_value = "production")]
+        profile: String,
+        /// Queue a store upload of each build when it succeeds
+        #[arg(long)]
+        submit: bool,
+        /// The app's directory (defaults to the current one)
+        #[arg(long)]
+        project: Option<PathBuf>,
+    },
+    /// List the watches
+    Ls,
+    /// Stop watching a pattern
+    Unwatch {
+        #[arg(long, default_value = "v*")]
+        pattern: String,
+        #[arg(long)]
+        project: Option<PathBuf>,
+    },
 }
 
 #[derive(Subcommand)]
@@ -125,6 +156,11 @@ enum Cmd {
         #[arg(long, default_value_t = 3)]
         keep: usize,
     },
+    /// Build an app when a new release tag appears (the daemon checks every 5 minutes)
+    Tags {
+        #[command(subcommand)]
+        action: TagsAction,
+    },
     /// Build secrets kept out of git: per-app values in the login keychain, set as environment
     /// variables in that app's builds
     Secret {
@@ -177,6 +213,9 @@ enum Cmd {
         /// When to start; same forms as `add --at`
         #[arg(long)]
         at: Option<String>,
+        /// Build this tag, branch or commit (from git, not the working tree)
+        #[arg(long = "ref")]
+        git_ref: Option<String>,
     },
     /// Queue a store upload: .ipa to App Store Connect / TestFlight, .aab or .apk to Google Play
     Submit {
@@ -234,6 +273,8 @@ enum Cmd {
     /// Runs one platform's build; the daemon starts this for build jobs
     #[command(hide = true)]
     RunBuild {
+        #[arg(long)]
+        git_ref: Option<String>,
         #[arg(long)]
         platform: String,
         #[arg(long)]
@@ -329,6 +370,55 @@ fn main() -> Result<()> {
                 }),
             ))
         }
+        Cmd::Tags { action } => {
+            let here = |p: Option<PathBuf>| -> Result<String> {
+                let p = fs::canonicalize(p.map_or_else(std::env::current_dir, Ok)?)?;
+                Ok(p.to_string_lossy().into_owned())
+            };
+            match action {
+                TagsAction::Watch {
+                    pattern,
+                    platform,
+                    profile,
+                    submit,
+                    project,
+                } => {
+                    let project = here(project)?;
+                    build::load_profile(Path::new(&project), &profile)?;
+                    let w = tags::watch(
+                        &home(),
+                        tags::Watch {
+                            project,
+                            pattern,
+                            platform,
+                            profile,
+                            submit,
+                            baseline: vec![],
+                        },
+                    )?;
+                    println!(
+                        "watching {} in {} ({} existing tags count as built); the daemon checks every 5 minutes",
+                        w.pattern,
+                        w.project,
+                        w.baseline.len()
+                    );
+                    Ok(())
+                }
+                TagsAction::Ls => {
+                    for w in tags::list(&home()) {
+                        let submit = if w.submit { " --submit" } else { "" };
+                        println!(
+                            "{}  {}  --platform {} --profile {}{submit}",
+                            w.project, w.pattern, w.platform, w.profile
+                        );
+                    }
+                    Ok(())
+                }
+                TagsAction::Unwatch { pattern, project } => {
+                    tags::unwatch(&home(), &here(project)?, &pattern)
+                }
+            }
+        }
         Cmd::Secret { action } => {
             let here = |p: Option<PathBuf>| p.map_or_else(std::env::current_dir, Ok);
             match action {
@@ -377,12 +467,13 @@ fn main() -> Result<()> {
             notes,
             notes_language,
             at,
+            git_ref,
         } => {
             let project = fs::canonicalize(project.unwrap_or(std::env::current_dir()?))?;
             let body = serde_json::json!({
                 "platform": platform, "profile": profile, "project": project,
                 "simulator": simulator, "apk": apk, "submit": submit, "at": at,
-                "notes": notes, "notes_language": notes_language,
+                "notes": notes, "notes_language": notes_language, "git_ref": git_ref,
             });
             let jobs: Vec<Job> = serde_json::from_str(&api(port, "POST", "/builds", Some(body))?)?;
             for j in jobs {
@@ -391,6 +482,7 @@ fn main() -> Result<()> {
             Ok(())
         }
         Cmd::RunBuild {
+            git_ref,
             platform,
             profile,
             project,
@@ -406,6 +498,7 @@ fn main() -> Result<()> {
                 project: project.clone(),
                 simulator,
                 apk,
+                git_ref,
             })?;
             if submit {
                 let body = serde_json::json!({
@@ -789,7 +882,15 @@ pub(crate) fn display_cmd(cmd: &[String]) -> String {
             .filter(|a| *a == "--simulator" || *a == "--apk" || *a == "--submit")
             .map(|a| format!(" {a}"))
             .collect();
-        return format!("build {} ({}){flags}", arg("--platform"), arg("--profile"));
+        let at = match arg("--git-ref") {
+            r if r.is_empty() => String::new(),
+            r => format!(" at {r}"),
+        };
+        return format!(
+            "build {}{at} ({}){flags}",
+            arg("--platform"),
+            arg("--profile")
+        );
     }
     cmd.join(" ")
 }
@@ -852,6 +953,29 @@ fn parse_at(s: &str, now: DateTime<Local>) -> Result<i64> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_build_at_a_ref_says_which() {
+        let cmd = |extra: &[&str]| -> Vec<String> {
+            [
+                "lb",
+                "run-build",
+                "--platform",
+                "android",
+                "--profile",
+                "production",
+            ]
+            .iter()
+            .chain(extra)
+            .map(|s| s.to_string())
+            .collect()
+        };
+        assert_eq!(display_cmd(&cmd(&[])), "build android (production)");
+        assert_eq!(
+            display_cmd(&cmd(&["--submit", "--git-ref", "v1.1.0"])),
+            "build android at v1.1.0 (production) --submit"
+        );
+    }
 
     #[test]
     fn parse_at_forms() {

@@ -150,6 +150,22 @@ with a service account: create an edit, upload, set the track release, commit; a
 deletes the edit so it doesn't block the next upload. The package name comes from
 `applicationId` or `expo.android.package` in app.json.
 
+## Release tags
+
+```bash
+launchbay build --platform all --ref v1.2.0          # build a tag, branch or commit, not the working tree
+launchbay tags watch --pattern 'v*' --submit         # build (and upload) every new matching tag
+launchbay tags ls
+launchbay tags unwatch --pattern 'v*'
+```
+
+`--ref` builds the commit's files as `git archive` has them, so uncommitted edits and untracked
+files stay out, and its settings come from that commit's own eas.json or launchbay.toml. A watch
+remembers the tags that match when it's made as already built; the daemon then runs `git fetch
+--tags` for each watched app at start and every 5 minutes, and queues a `--ref` build of each new
+match (with `--platform`, `--profile` and `--submit` from the watch), once. Watches are in
+`~/.launchbay/tag-watches.json`, handled tags in `tag-seen.json`.
+
 ## Promote
 
 ```bash

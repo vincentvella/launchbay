@@ -14,7 +14,8 @@ export function describeJob(job: Job): string {
   const { cmd } = job;
   if (cmd[1] === 'run-build') {
     const flags = cmd.filter((a) => a === '--simulator' || a === '--apk' || a === '--submit').join(' ');
-    return `build ${argAfter(cmd, '--platform')} (${argAfter(cmd, '--profile')}) ${flags}`.trim();
+    const ref = argAfter(cmd, '--git-ref');
+    return `build ${argAfter(cmd, '--platform')}${ref ? ` at ${ref}` : ''} (${argAfter(cmd, '--profile')}) ${flags}`.trim();
   }
   if (cmd[1] === 'run-promote') {
     const rollout = argAfter(cmd, '--rollout');

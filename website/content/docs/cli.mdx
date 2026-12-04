@@ -32,6 +32,17 @@ Times for `--at`: `+10m`, `+2h`, `21:30`, `"2026-11-20 21:30"` or RFC 3339.
 | `--submit` | Queue a store upload of each build when it succeeds. |
 | `--notes TEXT`, `--notes-language L` | Release notes for those uploads (default `en-US`). |
 | `--at T` | When to start. |
+| `--ref REF` | Build this tag, branch or commit from git instead of the working tree. |
+
+## Release tags
+
+| Command | What it does |
+|---|---|
+| `launchbay tags watch [--pattern 'v*'] [--platform P] [--profile P] [--submit] [--project DIR]` | Build each new matching tag; the daemon checks every 5 minutes. |
+| `launchbay tags ls` | The watches. |
+| `launchbay tags unwatch [--pattern 'v*'] [--project DIR]` | Stop one. |
+
+See [Builds](/docs/builds#release-tags).
 
 ## Submit
 
