@@ -46,6 +46,9 @@ so overlapping builds don't mix), prints them at the end of the log, and the His
 latest hit rate per kind.
 Dependencies come from the package manager's own global cache.
 
+A build fails at once if the volume holding `~/.launchbay` has less than 10 GB free, instead of
+running out partway through Xcode or Gradle; `launchbay prune` frees old artifacts and logs.
+
 From an eas.json profile it reads `extends`, `env`, `distribution`, `developmentClient` and
 `ios.enterpriseProvisioning` (which pick the export method, above), `autoIncrement`, `ios.simulator`, `ios.buildConfiguration`, `ios.scheme`,
 `android.buildType` and `android.gradleCommand`. As on EAS, a `developmentClient` profile builds

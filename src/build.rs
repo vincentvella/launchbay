@@ -165,10 +165,45 @@ fn merge(base: &mut Value, over: &Value) {
 }
 
 /// Builds and returns the artifact path.
+/// A build copies the app, installs node_modules and Pods and writes native output: gigabytes.
+const MIN_FREE_BYTES: u64 = 10 * 1024 * 1024 * 1024;
+
+/// Bytes free to this user on the volume holding `path`.
+fn free_bytes(path: &Path) -> Result<u64> {
+    let c = std::ffi::CString::new(path.as_os_str().as_encoded_bytes())?;
+    let mut st: libc::statvfs = unsafe { std::mem::zeroed() };
+    if unsafe { libc::statvfs(c.as_ptr(), &mut st) } != 0 {
+        bail!(
+            "statvfs {}: {}",
+            path.display(),
+            std::io::Error::last_os_error()
+        );
+    }
+    Ok(st.f_bavail as u64 * st.f_frsize as u64)
+}
+
+/// Fails before any work when the volume is nearly full, rather than deep inside xcodebuild or
+/// Gradle with an error that doesn't say why.
+fn check_free_space(home: &Path, need: u64) -> Result<()> {
+    fs::create_dir_all(home)?;
+    let free = free_bytes(home)?;
+    if free < need {
+        bail!(
+            "only {:.1} GB free on the volume holding {}; a build needs about {} GB. Free some space \
+             (`launchbay prune` deletes old artifacts and logs) and retry",
+            free as f64 / 1e9,
+            home.display(),
+            need / 1_000_000_000
+        );
+    }
+    Ok(())
+}
+
 pub fn run(a: BuildArgs) -> Result<PathBuf> {
     let job = std::env::var("LAUNCHBAY_JOB_ID")
         .context("run-build is meant to be started by the daemon")?;
     let home = crate::home();
+    check_free_space(&home, MIN_FREE_BYTES)?;
     let raw = load_section(&a.project, "build", &a.profile)?;
     let mut profile = profile_from(&raw)?;
     profile.simulator |= a.simulator;
@@ -1055,6 +1090,16 @@ android = { track = "beta", serviceAccountKeyPath = "play.json" }
             "a broken file is an error, not ignored"
         );
         fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn a_nearly_full_volume_fails_the_build_before_it_starts() {
+        let home = std::env::temp_dir();
+        let free = free_bytes(&home).unwrap();
+        assert!(free > 0);
+        check_free_space(&home, 1).unwrap();
+        let err = check_free_space(&home, free.saturating_mul(2).max(1)).unwrap_err();
+        assert!(format!("{err:#}").contains("GB free"), "{err:#}");
     }
 
     #[test]
