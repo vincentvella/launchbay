@@ -237,6 +237,8 @@ pub fn run(a: BuildArgs) -> Result<PathBuf> {
     // Lets an app config leave dev-only plugins out; EAS_BUILD did that on EAS.
     env.insert("EXPO_RELEASE".into(), "1".into());
     let (pm, pm_dir) = PackageManager::detect(&app, &work)?;
+    let hooks = Hooks::read(&app, &pm, &a.platform, &a.profile);
+    hooks.run("eas-build-pre-install", &env)?;
     step(&format!("Installing dependencies with {}", pm.name()));
     sh(pm.install(), &pm_dir, &env)?;
 
@@ -260,28 +262,39 @@ pub fn run(a: BuildArgs) -> Result<PathBuf> {
         sh(cmd, &app, &env)?;
     }
 
+    // Prebuild runs pod install itself; a bare project's Pods are installed here, before
+    // post-install, which is where EAS runs it too.
+    if bare && a.platform == "ios" && app.join("ios/Podfile").exists() {
+        step("pod install");
+        sh(vec!["pod".into(), "install".into()], &app.join("ios"), &env)?;
+    }
+    hooks.run("eas-build-post-install", &env)?;
+
     let out = home.join("artifacts").join(&job);
     fs::create_dir_all(&out)?;
     // ccache's own counters are global, so overlapping builds would mix; this log is ours alone.
     let ccache_log = work.join("ccache-stats.log");
     env.insert("CCACHE_STATSLOG".into(), ccache_log.display().to_string());
-    let artifact = match a.platform.as_str() {
-        "ios" => {
-            let team = apple_team(&a.project, &a.profile);
-            build_ios(&app, &profile, &out, &env, bare, build_number, &team)?
-        }
-        "android" => build_android(&app, &a.project, &profile, &out, &env, build_number)?,
-        "web" => {
-            let dest = out.join("web");
-            step("expo export --platform web");
-            let mut cmd = pm.exec("expo");
-            cmd.extend(["export", "--platform", "web", "--output-dir"].map(String::from));
-            cmd.push(dest.display().to_string());
-            sh(cmd, &app, &env)?;
-            dest
-        }
-        p => bail!("unknown platform {p:?}"),
-    };
+    let built = (|| -> Result<PathBuf> {
+        Ok(match a.platform.as_str() {
+            "ios" => {
+                let team = apple_team(&a.project, &a.profile);
+                build_ios(&app, &profile, &out, &env, build_number, &team)?
+            }
+            "android" => build_android(&app, &a.project, &profile, &out, &env, build_number)?,
+            "web" => {
+                let dest = out.join("web");
+                step("expo export --platform web");
+                let mut cmd = pm.exec("expo");
+                cmd.extend(["export", "--platform", "web", "--output-dir"].map(String::from));
+                cmd.push(dest.display().to_string());
+                sh(cmd, &app, &env)?;
+                dest
+            }
+            p => bail!("unknown platform {p:?}"),
+        })
+    })();
+    let artifact = hooks.finish(built, &env)?;
     step(&format!("artifact: {}", artifact.display()));
     if let Some((hits, misses)) = fs::read_to_string(&ccache_log)
         .ok()
@@ -295,6 +308,99 @@ pub fn run(a: BuildArgs) -> Result<PathBuf> {
         crate::db::Db::open(&home.join("launchbay.db"))?.set_ccache(id, hits, misses)?;
     }
     Ok(artifact)
+}
+
+/// EAS's build lifecycle hooks: package.json scripts EAS runs at fixed points in a build.
+/// Launchbay runs the same ones at the same points, with the same EAS_BUILD_* variables.
+struct Hooks {
+    app: PathBuf,
+    pm: String,
+    scripts: Vec<String>,
+    env: Vec<(String, String)>,
+}
+
+impl Hooks {
+    fn read(app: &Path, pm: &PackageManager, platform: &str, profile: &str) -> Self {
+        let pkg: Value = fs::read_to_string(app.join("package.json"))
+            .ok()
+            .and_then(|t| serde_json::from_str(&t).ok())
+            .unwrap_or_default();
+        let scripts = pkg["scripts"]
+            .as_object()
+            .map(|m| {
+                m.keys()
+                    .filter(|k| k.starts_with("eas-build-"))
+                    .cloned()
+                    .collect()
+            })
+            .unwrap_or_default();
+        Self {
+            app: app.to_path_buf(),
+            pm: pm.name().to_string(),
+            scripts,
+            env: vec![
+                ("EAS_BUILD_PLATFORM".into(), platform.into()),
+                ("EAS_BUILD_PROFILE".into(), profile.into()),
+            ],
+        }
+    }
+
+    /// Runs `name` if the app defines it.
+    fn run(&self, name: &str, env: &HashMap<String, String>) -> Result<()> {
+        self.run_with(name, env, &[])
+    }
+
+    fn run_with(
+        &self,
+        name: &str,
+        env: &HashMap<String, String>,
+        extra: &[(&str, &str)],
+    ) -> Result<()> {
+        if !self.scripts.iter().any(|s| s == name) {
+            return Ok(());
+        }
+        step(&format!("{} run {name}", self.pm));
+        let mut env = env.clone();
+        env.extend(self.env.iter().cloned());
+        env.extend(extra.iter().map(|(k, v)| (k.to_string(), v.to_string())));
+        sh(
+            vec![self.pm.clone(), "run".into(), name.into()],
+            &self.app,
+            &env,
+        )
+        .with_context(|| format!("the {name} script failed"))
+    }
+
+    /// After the native build: eas-build-on-success or -on-error, then -on-complete with
+    /// EAS_BUILD_STATUS. A failing on-success hook fails the build, as on EAS; a failing hook
+    /// after a failed build is reported, but the build's own error is the one returned.
+    fn finish(&self, built: Result<PathBuf>, env: &HashMap<String, String>) -> Result<PathBuf> {
+        match built {
+            Ok(artifact) => {
+                self.run("eas-build-on-success", env)?;
+                self.run_with(
+                    "eas-build-on-complete",
+                    env,
+                    &[("EAS_BUILD_STATUS", "finished")],
+                )?;
+                Ok(artifact)
+            }
+            Err(e) => {
+                for (name, extra) in [
+                    ("eas-build-on-error", vec![]),
+                    (
+                        "eas-build-on-complete",
+                        vec![("EAS_BUILD_STATUS", "errored")],
+                    ),
+                ] {
+                    if let Err(hook) = self.run_with(name, env, &extra) {
+                        eprintln!("{hook:#}");
+                    }
+                }
+                Err(e)
+            }
+        }
+    }
 }
 
 /// Hits and misses in a ccache stats log (CCACHE_STATSLOG): a `# file` line per compile, then its
@@ -397,15 +503,10 @@ fn build_ios(
     p: &Profile,
     out: &Path,
     env: &HashMap<String, String>,
-    bare: bool,
     build_number: Option<u64>,
     team: &str,
 ) -> Result<PathBuf> {
     let ios = app.join("ios");
-    if bare && ios.join("Podfile").exists() {
-        step("pod install");
-        sh(vec!["pod".into(), "install".into()], &ios, env)?;
-    }
     let workspace = find_ext(&ios, "xcworkspace")?.context("no .xcworkspace in ios/")?;
     let scheme = match &p.scheme {
         Some(s) => s.clone(),
@@ -1100,6 +1201,69 @@ android = { track = "beta", serviceAccountKeyPath = "play.json" }
         check_free_space(&home, 1).unwrap();
         let err = check_free_space(&home, free.saturating_mul(2).max(1)).unwrap_err();
         assert!(format!("{err:#}").contains("GB free"), "{err:#}");
+    }
+
+    fn hooks_app(scripts: Value) -> (crate::submit::tests::tempdir::Dir, Hooks) {
+        let dir = crate::submit::tests::tempdir::Dir::new();
+        fs::write(
+            dir.0.join("package.json"),
+            json!({ "scripts": scripts }).to_string(),
+        )
+        .unwrap();
+        let hooks = Hooks::read(&dir.0, &PackageManager::Npm, "android", "production");
+        (dir, hooks)
+    }
+
+    fn hook_log(dir: &Path) -> String {
+        fs::read_to_string(dir.join("log")).unwrap_or_default()
+    }
+
+    #[test]
+    fn eas_build_hooks_run_at_their_points_with_eas_variables() {
+        if Command::new("npm").arg("--version").output().is_err() {
+            return; // npm runs the scripts; skip where it isn't installed.
+        }
+        let rec = |n: &str| {
+            format!("echo {n} $EAS_BUILD_PLATFORM $EAS_BUILD_PROFILE $EAS_BUILD_STATUS >> log")
+        };
+        let scripts = json!({
+            "eas-build-pre-install": rec("pre"),
+            "eas-build-on-success": rec("success"),
+            "eas-build-on-error": rec("error"),
+            "eas-build-on-complete": rec("complete"),
+            "build": "echo not a hook >> log",
+        });
+        let env = HashMap::new();
+
+        let (dir, hooks) = hooks_app(scripts.clone());
+        hooks.run("eas-build-pre-install", &env).unwrap();
+        hooks.run("eas-build-post-install", &env).unwrap(); // not defined: nothing runs
+        hooks.finish(Ok(PathBuf::from("a.aab")), &env).unwrap();
+        assert_eq!(
+            hook_log(&dir.0),
+            "pre android production\nsuccess android production\ncomplete android production finished\n"
+        );
+
+        let (dir, hooks) = hooks_app(scripts);
+        let err = hooks
+            .finish(Err(anyhow::anyhow!("gradle failed")), &env)
+            .unwrap_err();
+        assert_eq!(
+            format!("{err:#}"),
+            "gradle failed",
+            "the build's own error, not a hook's"
+        );
+        assert_eq!(
+            hook_log(&dir.0),
+            "error android production\ncomplete android production errored\n"
+        );
+
+        let (_dir, hooks) = hooks_app(json!({ "eas-build-on-success": "exit 3" }));
+        let err = hooks.finish(Ok(PathBuf::from("a.aab")), &env).unwrap_err();
+        assert!(
+            format!("{err:#}").contains("eas-build-on-success"),
+            "{err:#}"
+        );
     }
 
     #[test]
