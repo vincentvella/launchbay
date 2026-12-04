@@ -266,11 +266,24 @@ pub fn run(a: BuildArgs) -> Result<PathBuf> {
     env.insert("CI".into(), "1".into());
     // Lets an app config leave dev-only plugins out; EAS_BUILD did that on EAS.
     env.insert("EXPO_RELEASE".into(), "1".into());
-    let (pm, pm_dir) = PackageManager::detect(&app, &work)?;
-    let hooks = Hooks::read(&app, &pm, &a.platform, &a.profile);
+    // A native app (no package.json) has no JS to install, prebuild or hook.
+    let js = app.join("package.json").exists();
+    let pm = if js {
+        let (pm, pm_dir) = PackageManager::detect(&app, &work)?;
+        Some((pm, pm_dir))
+    } else {
+        step("No package.json: a native project, so no JS install or prebuild");
+        None
+    };
+    let hooks = match &pm {
+        Some((pm, _)) => Hooks::read(&app, pm, &a.platform, &a.profile),
+        None => Hooks::none(),
+    };
     hooks.run("eas-build-pre-install", &env)?;
-    step(&format!("Installing dependencies with {}", pm.name()));
-    sh(pm.install(), &pm_dir, &env)?;
+    if let Some((pm, pm_dir)) = &pm {
+        step(&format!("Installing dependencies with {}", pm.name()));
+        sh(pm.install(), pm_dir, &env)?;
+    }
 
     // Same rule as EAS: a committed native folder means a bare project, so don't regenerate it.
     let native = if a.platform == "ios" {
@@ -285,7 +298,7 @@ pub fn run(a: BuildArgs) -> Result<PathBuf> {
     .trim()
     .is_empty();
     // A web export (store screenshots without a simulator) needs no native project.
-    if !bare && a.platform != "web" {
+    if let Some((pm, _)) = pm.as_ref().filter(|_| !bare && a.platform != "web") {
         step(&format!("expo prebuild --platform {native}"));
         let mut cmd = pm.exec("expo");
         cmd.extend(["prebuild".into(), "--platform".into(), native.into()]);
@@ -318,6 +331,9 @@ pub fn run(a: BuildArgs) -> Result<PathBuf> {
             "web" => {
                 let dest = out.join("web");
                 step("expo export --platform web");
+                let (pm, _) = pm
+                    .as_ref()
+                    .context("a web export needs a JS app (package.json)")?;
                 let mut cmd = pm.exec("expo");
                 cmd.extend(["export", "--platform", "web", "--output-dir"].map(String::from));
                 cmd.push(dest.display().to_string());
@@ -447,6 +463,16 @@ struct Hooks {
 }
 
 impl Hooks {
+    /// No hooks: a native app has no package.json to define them.
+    fn none() -> Self {
+        Self {
+            app: PathBuf::new(),
+            pm: String::new(),
+            scripts: vec![],
+            env: vec![],
+        }
+    }
+
     fn read(app: &Path, pm: &PackageManager, platform: &str, profile: &str) -> Self {
         let pkg: Value = fs::read_to_string(app.join("package.json"))
             .ok()
@@ -840,7 +866,7 @@ fn build_android(
     env: &HashMap<String, String>,
     build_number: Option<u64>,
 ) -> Result<PathBuf> {
-    let android = app.join("android");
+    let android = android_root(app);
     let task = p.gradle_command.clone().unwrap_or_else(|| {
         if p.apk {
             ":app:assembleRelease"
@@ -894,12 +920,14 @@ fn build_android(
     if let Some(n) = build_number {
         // Rewritten in the workdir's build.gradle, as EAS does: Android Studio's
         // android.injected.version.code only reaches APK outputs, so a bundle kept the old number.
-        let gradle = android.join("app/build.gradle");
+        let gradle =
+            app_gradle(&android).context("no app/build.gradle(.kts) to set versionCode in")?;
         let src =
             fs::read_to_string(&gradle).with_context(|| format!("reading {}", gradle.display()))?;
         fs::write(
             &gradle,
-            set_version_code(&src, n).context("no versionCode in android/app/build.gradle")?,
+            set_version_code(&src, n)
+                .with_context(|| format!("no versionCode in {}", gradle.display()))?,
         )?;
         println!("versionCode {n}");
     }
@@ -910,7 +938,16 @@ fn build_android(
     } else {
         "apk"
     };
-    let built = newest_with_ext(&android.join("app/build/outputs"), ext)?
+    // Whatever module the task built: the newest output in any module's build/outputs (not
+    // build/intermediates, which holds an intermediary .aab too).
+    let mut found = Vec::new();
+    for e in fs::read_dir(&android)?.flatten() {
+        found.extend(newest_with_ext(&e.path().join("build/outputs"), ext)?);
+    }
+    let modified = |p: &PathBuf| fs::metadata(p).and_then(|m| m.modified()).ok();
+    let built = found
+        .into_iter()
+        .max_by_key(modified)
         .with_context(|| format!("gradle produced no .{ext}"))?;
     let dest = out.join(built.file_name().unwrap());
     fs::copy(&built, &dest)?;
@@ -988,21 +1025,59 @@ fn upload_key(project: &Path) -> Result<Option<(String, UploadKey)>> {
 }
 
 /// Replaces the number on the first `versionCode N` line (Groovy DSL, as Expo's template writes it).
+/// The Gradle project: `android/` in an Expo or React Native app, else the app itself when
+/// `gradlew` sits at its root (a native Android app).
+fn android_root(app: &Path) -> PathBuf {
+    let rn = app.join("android");
+    if !rn.join("gradlew").exists() && app.join("gradlew").exists() {
+        app.to_path_buf()
+    } else {
+        rn
+    }
+}
+
+/// The app module's build file, Groovy or Kotlin.
+fn app_gradle(root: &Path) -> Option<PathBuf> {
+    ["app/build.gradle", "app/build.gradle.kts"]
+        .iter()
+        .map(|f| root.join(f))
+        .find(|p| p.exists())
+}
+
+/// The app module's `applicationId`, for a native app without an app.json to name its package.
+pub fn gradle_application_id(project: &Path) -> Option<String> {
+    let src = fs::read_to_string(app_gradle(&android_root(project))?).ok()?;
+    src.lines().find_map(|l| {
+        let rest = l.trim_start().strip_prefix("applicationId")?;
+        let quoted = rest.trim().trim_start_matches('=').trim();
+        let q = quoted.chars().next().filter(|c| *c == '"' || *c == '\'')?;
+        Some(quoted[1..].split(q).next()?.to_string())
+    })
+}
+
+/// Sets the first `versionCode N` (Groovy) or `versionCode = N` (Kotlin) line to `n`.
 fn set_version_code(gradle: &str, n: u64) -> Option<String> {
     let mut done = false;
     let lines: Vec<String> = gradle
         .split_inclusive('\n')
         .map(|line| {
             let t = line.trim_start();
-            match t.strip_prefix("versionCode") {
-                Some(rest) if !done && rest.trim().trim_end_matches(';').parse::<u64>().is_ok() => {
-                    done = true;
-                    let indent = &line[..line.len() - t.len()];
-                    let nl = if line.ends_with('\n') { "\n" } else { "" };
-                    format!("{indent}versionCode {n}{nl}")
-                }
-                _ => line.to_string(),
+            let Some(rest) = t.strip_prefix("versionCode") else {
+                return line.to_string();
+            };
+            let value = rest.trim().trim_end_matches(';');
+            let (kts, value) = match value.strip_prefix('=') {
+                Some(v) => (true, v.trim()),
+                None => (false, value),
+            };
+            if done || value.parse::<u64>().is_err() {
+                return line.to_string();
             }
+            done = true;
+            let indent = &line[..line.len() - t.len()];
+            let nl = if line.ends_with('\n') { "\n" } else { "" };
+            let eq = if kts { " =" } else { "" };
+            format!("{indent}versionCode{eq} {n}{nl}")
         })
         .collect();
     done.then(|| lines.concat())
@@ -1638,6 +1713,41 @@ android = { track = "beta", serviceAccountKeyPath = "play.json" }
         assert!(out.contains("// versionCode 9"));
         assert_eq!(out.len(), src.len() + 1);
         assert!(set_version_code("android {}\n", 2).is_none());
+    }
+
+    #[test]
+    fn kotlin_gradle_files_get_their_version_code_and_package_read() {
+        let kts = "android {\n    defaultConfig {\n        applicationId = \"com.example.native\"\n        versionCode = 3\n    }\n}\n";
+        assert!(
+            set_version_code(kts, 42)
+                .unwrap()
+                .contains("        versionCode = 42\n")
+        );
+
+        let app = crate::submit::tests::tempdir::Dir::new();
+        fs::write(app.0.join("gradlew"), "").unwrap();
+        fs::create_dir_all(app.0.join("app")).unwrap();
+        fs::write(app.0.join("app/build.gradle.kts"), kts).unwrap();
+        assert_eq!(android_root(&app.0), app.0);
+        assert_eq!(
+            gradle_application_id(&app.0).as_deref(),
+            Some("com.example.native")
+        );
+
+        // A React Native app's Gradle project is android/, Groovy, single quotes or double.
+        let rn = crate::submit::tests::tempdir::Dir::new();
+        fs::create_dir_all(rn.0.join("android/app")).unwrap();
+        fs::write(rn.0.join("android/gradlew"), "").unwrap();
+        fs::write(
+            rn.0.join("android/app/build.gradle"),
+            "    applicationId 'com.example.rn'\n",
+        )
+        .unwrap();
+        assert_eq!(android_root(&rn.0), rn.0.join("android"));
+        assert_eq!(
+            gradle_application_id(&rn.0).as_deref(),
+            Some("com.example.rn")
+        );
     }
 
     #[test]

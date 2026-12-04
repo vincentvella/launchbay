@@ -93,6 +93,16 @@ build of that app gets it as an environment variable (the profile's `env` wins o
 `launchbay secret ls` lists the names, `rm` deletes one. Only names are written to disk
 (`~/.launchbay/secrets.json`).
 
+### Native Android apps
+
+An app with no `package.json` and `gradlew` at its root is built as a native Android app: no JS
+install, prebuild or hooks, just Gradle (`:app:bundleRelease`, or `:app:assembleRelease` with
+`--apk`, or the profile's `android.gradleCommand` for another module). Keep its settings in
+[`launchbay.toml`](#settings-without-easjson). Signing, ccache, `autoIncrement` (Groovy
+`versionCode 1` or Kotlin `versionCode = 1` in `app/build.gradle(.kts)`) and uploads work as for
+Expo apps; the Play package name comes from the submit profile's `applicationId`, else app.json,
+else `applicationId` in `app/build.gradle(.kts)`.
+
 ### Settings without eas.json
 
 An app without Expo can keep the same settings in `launchbay.toml` at its root: the same

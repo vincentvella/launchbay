@@ -73,6 +73,16 @@ Turn `autoIncrement` off to build with the project's own number.
 
 Apps without Expo can keep the same settings in `launchbay.toml`; see [Settings](/docs/settings).
 
+## Native Android apps
+
+An app with no `package.json` and `gradlew` at its root is built as a native Android app: no JS
+install, prebuild or hooks, just Gradle (`:app:bundleRelease`, or `:app:assembleRelease` with
+`--apk`, or the profile's `android.gradleCommand` for another module). Keep its settings in
+[`launchbay.toml`](/docs/settings). Signing, ccache, `autoIncrement` (Groovy
+`versionCode 1` or Kotlin `versionCode = 1` in `app/build.gradle(.kts)`) and uploads work as for
+Expo apps; the Play package name comes from the submit profile's `applicationId`, else app.json,
+else `applicationId` in `app/build.gradle(.kts)`.
+
 ## Release tags
 
 ```bash
