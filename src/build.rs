@@ -29,6 +29,8 @@ pub struct Profile {
     pub apk: bool,
     pub gradle_command: Option<String>,
     pub ios_export: IosExport,
+    /// The EAS Update channel the build asks expo-updates for.
+    pub channel: Option<String>,
 }
 
 /// How a device build is signed and exported, from eas.json: `ios.enterpriseProvisioning:
@@ -130,6 +132,7 @@ fn profile_from(p: &Value) -> Result<Profile> {
         gradle_command: s(&p["android"]["gradleCommand"])
             .or(dev_client.then(|| ":app:assembleDebug".into())),
         ios_export,
+        channel: s(&p["channel"]),
     })
 }
 
@@ -262,6 +265,9 @@ pub fn run(a: BuildArgs) -> Result<PathBuf> {
         sh(cmd, &app, &env)?;
     }
 
+    if let Some(channel) = &profile.channel {
+        set_update_channel(&app, native, channel)?;
+    }
     // Prebuild runs pod install itself; a bare project's Pods are installed here, before
     // post-install, which is where EAS runs it too.
     if bare && a.platform == "ios" && app.join("ios/Podfile").exists() {
@@ -308,6 +314,100 @@ pub fn run(a: BuildArgs) -> Result<PathBuf> {
         crate::db::Db::open(&home.join("launchbay.db"))?.set_ccache(id, hits, misses)?;
     }
     Ok(artifact)
+}
+
+/// What EAS Build does with a profile's `channel`: the native expo-updates config gets an
+/// `expo-channel-name` request header, so the build asks EAS Update for that channel's updates.
+/// An app without expo-updates configured is left alone, with a note.
+fn set_update_channel(app: &Path, platform: &str, channel: &str) -> Result<()> {
+    let header = serde_json::to_string(&serde_json::json!({ "expo-channel-name": channel }))?;
+    match platform {
+        "ios" => {
+            let Some(plist) = expo_plist(&app.join("ios")) else {
+                println!(
+                    "note: channel {channel:?} set, but this app has no expo-updates config (Expo.plist)"
+                );
+                return Ok(());
+            };
+            step(&format!(
+                "EAS Update channel {channel:?} in {}",
+                plist.display()
+            ));
+            let status = Command::new("plutil")
+                .args(["-replace", "EXUpdatesRequestHeaders", "-json", &header])
+                .arg(&plist)
+                .status()?;
+            if !status.success() {
+                bail!("plutil could not set the channel in {}", plist.display());
+            }
+        }
+        "android" => {
+            let manifest = app.join("android/app/src/main/AndroidManifest.xml");
+            let xml = fs::read_to_string(&manifest).unwrap_or_default();
+            let Some(updated) = with_channel_header(&xml, &header) else {
+                println!(
+                    "note: channel {channel:?} set, but this app has no expo-updates config (AndroidManifest.xml)"
+                );
+                return Ok(());
+            };
+            step(&format!(
+                "EAS Update channel {channel:?} in {}",
+                manifest.display()
+            ));
+            fs::write(&manifest, updated)?;
+        }
+        _ => {}
+    }
+    Ok(())
+}
+
+/// The app's Expo.plist with an EXUpdatesURL, outside Pods and build output.
+fn expo_plist(ios: &Path) -> Option<PathBuf> {
+    let mut stack = vec![ios.to_path_buf()];
+    while let Some(dir) = stack.pop() {
+        for e in fs::read_dir(&dir).ok()?.flatten() {
+            let p = e.path();
+            let name = e.file_name();
+            if p.is_dir()
+                && !["Pods", "build", "DerivedData"].contains(&name.to_str().unwrap_or(""))
+            {
+                stack.push(p);
+            } else if name == "Expo.plist"
+                && fs::read_to_string(&p).is_ok_and(|t| t.contains("EXUpdatesURL"))
+            {
+                return Some(p);
+            }
+        }
+    }
+    None
+}
+
+const ANDROID_HEADERS_KEY: &str = "expo.modules.updates.UPDATES_CONFIGURATION_REQUEST_HEADERS_KEY";
+
+/// `xml` with the request-headers meta-data set to `header` (replacing one already there), placed
+/// after the update URL; None when the manifest doesn't configure expo-updates.
+fn with_channel_header(xml: &str, header: &str) -> Option<String> {
+    let value = header
+        .replace('&', "&amp;")
+        .replace('"', "&quot;")
+        .replace('<', "&lt;")
+        .replace('>', "&gt;");
+    let line =
+        format!(r#"<meta-data android:name="{ANDROID_HEADERS_KEY}" android:value="{value}"/>"#);
+    let mut out: Vec<String> = Vec::new();
+    let mut placed = false;
+    for l in xml.lines() {
+        if l.contains(ANDROID_HEADERS_KEY) {
+            continue;
+        }
+        out.push(l.to_string());
+        if !placed && l.contains("expo.modules.updates.EXPO_UPDATE_URL") {
+            let indent: String = l.chars().take_while(|c| c.is_whitespace()).collect();
+            out.push(format!("{indent}{line}"));
+            placed = true;
+        }
+    }
+    placed.then(|| out.join("\n") + "\n")
 }
 
 /// EAS's build lifecycle hooks: package.json scripts EAS runs at fixed points in a build.
@@ -1264,6 +1364,19 @@ android = { track = "beta", serviceAccountKeyPath = "play.json" }
             format!("{err:#}").contains("eas-build-on-success"),
             "{err:#}"
         );
+    }
+
+    #[test]
+    fn the_channel_goes_into_the_android_manifest_once() {
+        let xml = "<manifest>\n  <application>\n    <meta-data android:name=\"expo.modules.updates.EXPO_UPDATE_URL\" android:value=\"https://u.expo.dev/x\"/>\n  </application>\n</manifest>\n";
+        let header = r#"{"expo-channel-name":"production"}"#;
+        let once = with_channel_header(xml, header).unwrap();
+        assert!(once.contains(r#"    <meta-data android:name="expo.modules.updates.UPDATES_CONFIGURATION_REQUEST_HEADERS_KEY" android:value="{&quot;expo-channel-name&quot;:&quot;production&quot;}"/>"#), "{once}");
+        // Setting another channel replaces the header rather than adding a second.
+        let twice = with_channel_header(&once, r#"{"expo-channel-name":"beta"}"#).unwrap();
+        assert_eq!(twice.matches(ANDROID_HEADERS_KEY).count(), 1);
+        assert!(twice.contains("beta") && !twice.contains("production"));
+        assert_eq!(with_channel_header("<manifest/>", header), None);
     }
 
     #[test]

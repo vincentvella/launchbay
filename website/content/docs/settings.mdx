@@ -72,6 +72,7 @@ are ignored.
 | `env` | Environment variables for the build (strings). Builds also get `EXPO_RELEASE=1`. |
 | `distribution` | `internal` exports an ad hoc build (iOS) instead of App Store. |
 | `developmentClient` | With `distribution: internal`, a development export, and a Debug build unless overridden. |
+| `channel` | EAS Update channel: the build asks expo-updates for this channel's updates (`expo-channel-name` header), as on EAS. Needs expo-updates configured. |
 | `autoIncrement` | Build number one past the highest the store has. `ios.autoIncrement` and `android.autoIncrement` override it per platform. |
 | `ios.simulator` | Build a simulator `.app`, no signing. |
 | `ios.buildConfiguration` | Xcode configuration, default `Release`. |
