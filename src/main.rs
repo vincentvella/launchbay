@@ -185,6 +185,38 @@ enum Cmd {
         #[arg(last = true, required = true)]
         cmd: Vec<String>,
     },
+    /// Queue a release: per platform, a build when the native layer changed since a successful
+    /// build of this profile (its fingerprint), else an OTA update (`eas update`) to the
+    /// profile's channel
+    Release {
+        #[arg(long, value_parser = ["ios", "android", "all"])]
+        platform: String,
+        /// Build profile from launchbay.toml or eas.json (following `extends`); needs a `channel`
+        /// for the update half
+        #[arg(long, default_value = "production")]
+        profile: String,
+        /// The app's directory (defaults to the current one)
+        #[arg(long)]
+        project: Option<PathBuf>,
+        /// Android: an .apk instead of an .aab, when it builds
+        #[arg(long)]
+        apk: bool,
+        /// Queue a store upload of each build (an OTA update needs none)
+        #[arg(long)]
+        submit: bool,
+        /// Release notes for those uploads
+        #[arg(long, requires = "submit")]
+        notes: Option<String>,
+        /// The language of --notes
+        #[arg(long, default_value = "en-US")]
+        notes_language: String,
+        /// When to start; same forms as `add --at`
+        #[arg(long)]
+        at: Option<String>,
+        /// Release this tag, branch or commit (from git, not the working tree)
+        #[arg(long = "ref")]
+        git_ref: Option<String>,
+    },
     /// Queue an app build: one job per platform, on that platform's lane
     Build {
         #[arg(long, value_parser = ["ios", "android", "all"])]
@@ -273,6 +305,8 @@ enum Cmd {
     /// Runs one platform's build; the daemon starts this for build jobs
     #[command(hide = true)]
     RunBuild {
+        #[arg(long)]
+        release: bool,
         #[arg(long)]
         git_ref: Option<String>,
         #[arg(long)]
@@ -481,7 +515,31 @@ fn main() -> Result<()> {
             }
             Ok(())
         }
+        Cmd::Release {
+            platform,
+            profile,
+            project,
+            apk,
+            submit,
+            notes,
+            notes_language,
+            at,
+            git_ref,
+        } => {
+            let project = fs::canonicalize(project.unwrap_or(std::env::current_dir()?))?;
+            let body = serde_json::json!({
+                "platform": platform, "profile": profile, "project": project,
+                "apk": apk, "submit": submit, "at": at, "release": true,
+                "notes": notes, "notes_language": notes_language, "git_ref": git_ref,
+            });
+            let jobs: Vec<Job> = serde_json::from_str(&api(port, "POST", "/builds", Some(body))?)?;
+            for j in jobs {
+                println!("queued job {} ({})", j.id, display_cmd(&j.cmd));
+            }
+            Ok(())
+        }
         Cmd::RunBuild {
+            release,
             git_ref,
             platform,
             profile,
@@ -499,7 +557,12 @@ fn main() -> Result<()> {
                 simulator,
                 apk,
                 git_ref,
+                release,
             })?;
+            let Some(artifact) = artifact else {
+                println!("\n==> published an OTA update; there's no build to upload");
+                return Ok(());
+            };
             if submit {
                 let body = serde_json::json!({
                     "path": artifact, "profile": profile, "project": project,
@@ -892,8 +955,13 @@ pub(crate) fn display_cmd(cmd: &[String]) -> String {
             r if r.is_empty() => String::new(),
             r => format!(" at {r}"),
         };
+        let verb = if cmd.iter().any(|a| a == "--release") {
+            "release"
+        } else {
+            "build"
+        };
         return format!(
-            "build {}{at} ({}){flags}",
+            "{verb} {}{at} ({}){flags}",
             arg("--platform"),
             arg("--profile")
         );
@@ -980,6 +1048,10 @@ mod tests {
         assert_eq!(
             display_cmd(&cmd(&["--submit", "--git-ref", "v1.1.0"])),
             "build android at v1.1.0 (production) --submit"
+        );
+        assert_eq!(
+            display_cmd(&cmd(&["--release", "--git-ref", "v2"])),
+            "release android at v2 (production)"
         );
     }
 

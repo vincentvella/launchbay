@@ -188,6 +188,25 @@ with a service account: create an edit, upload, set the track release, commit; a
 deletes the edit so it doesn't block the next upload. The package name comes from
 `applicationId` or `expo.android.package` in app.json.
 
+## Release: build or OTA update
+
+```bash
+launchbay release --platform all                    # in the app's folder; --ref v1.3.0 for a tag
+launchbay release --platform all --submit           # and upload what it builds
+```
+
+A release builds only what needs building. For each platform it fingerprints the app (in a fresh
+copy, after installing dependencies) and looks for an earlier successful device build of the same
+app, platform and profile with the same native fingerprint and runtime version. If there is one,
+only JavaScript changed: it publishes an OTA update with `eas update` to the build profile's
+`channel` instead of building (no build minutes; EAS Update is metered by monthly active users).
+Otherwise it builds, and with `--submit` uploads, like `launchbay build`.
+
+The update half needs expo-updates in the app, a `channel` in the build profile, and eas-cli logged
+in on the daemon's account, or an `EXPO_TOKEN` (`launchbay secret set EXPO_TOKEN`). Builds from
+before Launchbay recorded fingerprints don't count, so an app's first release always builds. The
+app's New build form has a **Release** toggle for the same thing.
+
 ## Release tags
 
 ```bash

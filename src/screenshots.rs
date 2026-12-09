@@ -152,7 +152,9 @@ pub fn run(a: Args) -> Result<()> {
             simulator: platform == "ios",
             apk: platform == "android",
             git_ref: None,
+            release: false,
         })
+        .and_then(|a| a.context("the build produced no artifact"))
     };
     let mut captured: BTreeMap<String, Vec<PathBuf>> = BTreeMap::new();
     match cfg.backend {

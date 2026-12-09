@@ -143,8 +143,15 @@ B=$(lb build --platform android --project "$P" --submit --notes "Fixes the TV bu
 [ "$(lb ls --json | jq -r ".[] | select(.id == $B) | .cmd | index(\"--notes\") as \$i | .[\$i+1] + \"|\" + .[\$i+3]")" = "Fixes the TV button|fr-FR" ] \
   || fail "build notes not passed through"
 lb cancel "$B" >/dev/null
+out=$(curl -s -X POST "http://127.0.0.1:$LAUNCHBAY_PORT/builds" -H "authorization: Bearer $(cat "$LAUNCHBAY_HOME/token")" \
+  -H 'content-type: application/json' -d "{\"platform\":\"ios\",\"project\":\"$P\",\"release\":true,\"simulator\":true}")
+grep -q "for devices" <<<"$out" || fail "release accepted a simulator build: $out"
+RL=$(lb release --platform android --project "$P" --at +1d | awk '{print $3}')
+grep -q "release android (production)" <<<"$(lb ls)" || fail "release not described as one"
+[ "$(lb ls --json | jq -r ".[] | select(.id == $RL) | .cmd | index(\"--release\") != null")" = true ] || fail "release flag not passed"
+lb cancel "$RL" >/dev/null
 rm -rf "$P"
-ok "builds endpoint validates profiles, queues per-platform jobs, carries upload notes"
+ok "builds endpoint validates profiles, queues per-platform jobs, carries upload notes, queues releases"
 
 # --ref: a ref that names no commit is refused at queue time; a real one reaches the job, which
 # exports that commit (these jobs then fail fast: the test repo has nothing to build).

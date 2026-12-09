@@ -243,6 +243,15 @@ impl Db {
         Ok(())
     }
 
+    /// Jobs in `project` whose native fingerprint is `fingerprint`, newest first.
+    pub fn builds_with_fingerprint(&self, project: &str, fingerprint: &str) -> Result<Vec<Job>> {
+        let mut st = self.0.prepare(&format!(
+            "SELECT {COLS} FROM jobs WHERE cwd = ?1 AND fingerprint = ?2 ORDER BY id DESC"
+        ))?;
+        let rows = st.query_map(params![project, fingerprint], row)?;
+        Ok(rows.collect::<rusqlite::Result<_>>()?)
+    }
+
     pub fn set_fingerprint(
         &self,
         id: i64,
