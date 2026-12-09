@@ -18,6 +18,10 @@ pub struct Watch {
     pub platform: String,
     pub profile: String,
     pub submit: bool,
+    /// Run each tag as a release (an OTA update when the native layer is unchanged) rather than
+    /// always building. Watches made before this existed build.
+    #[serde(default)]
+    pub release: bool,
     /// Tags that matched when the watch was made: those are old releases, not new ones.
     pub baseline: Vec<String>,
 }
@@ -172,6 +176,7 @@ mod tests {
                 platform: "all".into(),
                 profile: "production".into(),
                 submit: true,
+                release: true,
                 baseline: vec![],
             },
         )
@@ -189,7 +194,7 @@ mod tests {
         git(&repo.0, &["tag", "v1.1.0"]);
         git(&repo.0, &["tag", "nightly-2"]);
         poll(&home.0, |w, t| {
-            assert!(w.submit);
+            assert!(w.submit && w.release);
             built.push(t.to_string());
             bail!("even a failed queue marks it seen")
         });

@@ -277,7 +277,7 @@ async fn tag_loop(d: S) {
                         notes_language: None,
                         at: None,
                         git_ref: Some(tag.to_string()),
-                        release: false,
+                        release: w.release,
                     },
                 )
                 .map(|_| ())
