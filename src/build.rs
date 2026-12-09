@@ -1605,15 +1605,16 @@ fn sh_watched(
             None
         };
         if let Some(why) = why {
-            // The whole group: gradlew's JVM and the daemon it forked.
-            unsafe { libc::killpg(pgid, libc::SIGTERM) };
+            // The whole tree, taken first: Gradle's daemon leaves the group.
+            let pids = crate::procs::tree(pgid);
+            crate::procs::signal(pgid, &pids, libc::SIGTERM);
             for _ in 0..100 {
                 if child.try_wait()?.is_some() {
                     break;
                 }
                 std::thread::sleep(std::time::Duration::from_millis(100));
             }
-            unsafe { libc::killpg(pgid, libc::SIGKILL) };
+            crate::procs::signal(pgid, &pids, libc::SIGKILL);
             let _ = child.wait();
             break Err(why);
         }

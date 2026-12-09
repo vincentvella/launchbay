@@ -236,11 +236,6 @@ fn first_entry(dir: &FsPath) -> Option<PathBuf> {
         .next()
 }
 
-fn signal_group(pid: i32, sig: i32) {
-    // Jobs run in their own process group, so this reaches xcodebuild/gradle children too.
-    unsafe { libc::kill(-pid, sig) };
-}
-
 fn prune_now(d: &S, policy: crate::prune::Policy) -> Result<crate::prune::Summary> {
     let mut blobs = crate::prune::Summary::default();
     let ids = {
@@ -1071,7 +1066,9 @@ async fn cancel(State(d): State<S>, Path(id): Path<i64>) -> ApiResult<Json<Job>>
                 StatusCode::CONFLICT,
                 format!("job {id} is not queued or running"),
             ))?;
-            signal_group(pid, libc::SIGTERM);
+            // Collected now, while a Gradle daemon (which leaves the group) is still a descendant.
+            let pids = crate::procs::tree(pid);
+            crate::procs::signal(pid, &pids, libc::SIGTERM);
             let d = d.clone();
             tokio::spawn(async move {
                 tokio::time::sleep(Duration::from_secs(10)).await;
@@ -1083,7 +1080,7 @@ async fn cancel(State(d): State<S>, Path(id): Path<i64>) -> ApiResult<Json<Job>>
                         .flatten()
                         .is_some_and(|j| j.status == "running");
                 if still {
-                    signal_group(pid, libc::SIGKILL);
+                    crate::procs::signal(pid, &pids, libc::SIGKILL);
                 }
             });
         }
