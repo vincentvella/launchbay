@@ -834,6 +834,12 @@ fn print_jobs(jobs: &Vec<Job>) {
         if let Some(a) = &j.artifact {
             println!("{:>5}  ↳ {}", "", a);
         }
+        if let Some(f) = &j.fingerprint {
+            match j.runtime_version.as_deref().filter(|r| r != f) {
+                Some(r) => println!("{:>5}  ↳ fingerprint {f}, runtime {r}", ""),
+                None => println!("{:>5}  ↳ fingerprint {f}", ""),
+            }
+        }
     }
 }
 

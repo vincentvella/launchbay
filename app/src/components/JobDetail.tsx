@@ -87,6 +87,12 @@ export function JobDetail({ job, now, onSelect, token }: Props) {
           → {job.artifact}
         </Text>
       )}
+      {job.fingerprint && (
+        <Text className="font-mono text-[11px] text-stone-500 dark:text-stone-400" numberOfLines={1} selectable>
+          native fingerprint {job.fingerprint}
+          {job.runtime_version && job.runtime_version !== job.fingerprint ? ` · runtime ${job.runtime_version}` : ''}
+        </Text>
+      )}
       {error && <Text className="text-orange-700 dark:text-orange-400">{error}</Text>}
       {submitting && isSubmittable(job) && (
         <SubmitForm

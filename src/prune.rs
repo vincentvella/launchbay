@@ -159,6 +159,8 @@ mod tests {
             artifact: (status == "succeeded").then(|| format!("/h/artifacts/{id}/app.aab")),
             ccache_hits: None,
             ccache_misses: None,
+            fingerprint: None,
+            runtime_version: None,
         }
     }
 

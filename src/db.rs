@@ -25,10 +25,18 @@ pub struct Job {
     pub ccache_hits: Option<i64>,
     #[serde(default)]
     pub ccache_misses: Option<i64>,
+    /// The native fingerprint (@expo/fingerprint) of an Expo build's platform: it changes when
+    /// anything that needs a new binary does.
+    #[serde(default)]
+    pub fingerprint: Option<String>,
+    /// The runtime version expo-updates resolved for the build: the OTA updates it will accept.
+    #[serde(default)]
+    pub runtime_version: Option<String>,
 }
 
 const COLS: &str = "id, lane, cmd, cwd, status, scheduled_at, created_at, started_at, \
-                    finished_at, exit_code, pid, error, cancel_requested, artifact, ccache_hits, ccache_misses";
+                    finished_at, exit_code, pid, error, cancel_requested, artifact, ccache_hits, ccache_misses, \
+                    fingerprint, runtime_version";
 
 fn row(r: &Row) -> rusqlite::Result<Job> {
     let cmd: String = r.get(2)?;
@@ -49,6 +57,8 @@ fn row(r: &Row) -> rusqlite::Result<Job> {
         artifact: r.get(13)?,
         ccache_hits: r.get(14)?,
         ccache_misses: r.get(15)?,
+        fingerprint: r.get(16)?,
+        runtime_version: r.get(17)?,
     })
 }
 
@@ -131,6 +141,17 @@ impl Db {
             c.execute_batch(
                 "ALTER TABLE jobs ADD COLUMN ccache_hits INTEGER;
                  ALTER TABLE jobs ADD COLUMN ccache_misses INTEGER;",
+            )?;
+        }
+        let has_fingerprint: bool = c.query_row(
+            "SELECT COUNT(*) FROM pragma_table_info('jobs') WHERE name = 'fingerprint'",
+            [],
+            |r| r.get(0),
+        )?;
+        if !has_fingerprint {
+            c.execute_batch(
+                "ALTER TABLE jobs ADD COLUMN fingerprint TEXT;
+                 ALTER TABLE jobs ADD COLUMN runtime_version TEXT;",
             )?;
         }
         Ok(Db(c))
@@ -218,6 +239,19 @@ impl Db {
         self.0.execute(
             "UPDATE jobs SET artifact = ?2 WHERE id = ?1",
             params![id, path],
+        )?;
+        Ok(())
+    }
+
+    pub fn set_fingerprint(
+        &self,
+        id: i64,
+        fingerprint: &str,
+        runtime_version: Option<&str>,
+    ) -> Result<()> {
+        self.0.execute(
+            "UPDATE jobs SET fingerprint = ?2, runtime_version = ?3 WHERE id = ?1",
+            params![id, fingerprint, runtime_version],
         )?;
         Ok(())
     }
@@ -358,6 +392,34 @@ impl Db {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_build_keeps_its_fingerprint_and_an_old_database_gains_the_columns() {
+        let dir = crate::submit::tests::tempdir::Dir::new();
+        let path = dir.0.join("launchbay.db");
+        // A database from before the fingerprint columns, with a job in it.
+        let old = Connection::open(&path).unwrap();
+        old.execute_batch(
+            "CREATE TABLE jobs(id INTEGER PRIMARY KEY, lane TEXT NOT NULL, cmd TEXT NOT NULL,
+               cwd TEXT NOT NULL, status TEXT NOT NULL DEFAULT 'queued', scheduled_at INTEGER,
+               created_at INTEGER NOT NULL, started_at INTEGER, finished_at INTEGER,
+               exit_code INTEGER, pid INTEGER, error TEXT, cancel_requested INTEGER NOT NULL DEFAULT 0,
+               artifact TEXT, ccache_hits INTEGER, ccache_misses INTEGER);
+             INSERT INTO jobs(lane, cmd, cwd, created_at) VALUES('ios', '[]', '/w', 1);",
+        )
+        .unwrap();
+        drop(old);
+        let db = Db::open(&path).unwrap();
+        assert_eq!(db.get(1).unwrap().unwrap().fingerprint, None);
+        db.set_fingerprint(1, "d81af82d", Some("d81af82d")).unwrap();
+        let j = db.get(1).unwrap().unwrap();
+        assert_eq!(
+            (j.fingerprint.as_deref(), j.runtime_version.as_deref()),
+            (Some("d81af82d"), Some("d81af82d"))
+        );
+        // Opening again doesn't try to add them twice.
+        Db::open(&path).unwrap();
+    }
 
     #[test]
     fn projects_newest_first_with_listing_only_ones_last_and_hidden_ones_out() {
