@@ -108,6 +108,13 @@ pub fn install(home: &std::path::Path, daemon_args: &[String]) -> Result<()> {
     let names: Vec<&str> = env.iter().map(|(k, _)| k.as_str()).collect();
     println!("installed {} ({})", path.display(), args[1..].join(" "));
     println!("environment from this shell: {}", names.join(", "));
+    if !names.iter().any(|n| n.starts_with("LAUNCHBAY_")) {
+        println!(
+            "no LAUNCHBAY_* settings in this shell: if you keep upload credentials in them, export \
+             them in ~/.zprofile or ~/.zshrc (the app's Set up reads your login shell) and rerun this, \
+             or keep them in the submit profile"
+        );
+    }
     println!("log: {}", log.display());
     println!("rerun this after changing those settings; `launchbay service uninstall` removes it");
     Ok(())

@@ -328,7 +328,9 @@ Drag `Launchbay.app` into Applications. The app carries its own `launchbay` bina
 (`Contents/Resources/bin/launchbay`, built by `bun run package` and listed in app.json's
 `basalt.resources`), so it doesn't need `cargo install`: when no daemon is running it offers **Set
 up the daemon**, which runs that binary's `service install` from your login shell (`$SHELL -il`),
-so the agent captures the same environment a terminal would. It also shows the `ln -s` to put the
+so the agent captures the same environment a terminal would. Settings you only export in one terminal session
+aren't in the login shell, so put `LAUNCHBAY_*` in `~/.zprofile` or `~/.zshrc` first. Run from
+the disk image (or a copy macOS translocated), the app asks to be moved to Applications instead. It also shows the `ln -s` to put the
 same binary on your PATH. It connects to `127.0.0.1:7717` and reconnects whenever
 the daemon restarts. It doesn't start the daemon itself: launched from Finder, it has macOS's bare
 GUI environment, with no Homebrew on PATH and none of your `LAUNCHBAY_*` settings, so builds
