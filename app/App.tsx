@@ -14,6 +14,7 @@ import { ListingsView } from './src/components/ListingsView';
 import { NewBuildForm } from './src/components/NewBuildForm';
 import type { Connection } from './src/useDaemon';
 import { useDaemon } from './src/useDaemon';
+import { isTransientLocation } from './src/install';
 import { shellQuote } from './src/shell';
 
 const CONNECTION_LABEL: Record<Connection, string> = {
@@ -35,6 +36,7 @@ function DaemonDown() {
   const [cli, setCli] = useState<string | null>(null);
   const [installing, setInstalling] = useState(false);
   const [error, setError] = useState<string | null>(null);
+  const transient = isTransientLocation(resourcePath());
 
   useEffect(() => {
     bundledCli(resourcePath()).then(setCli, () => setCli(null));
@@ -61,13 +63,20 @@ function DaemonDown() {
       <Text className="text-[15px] font-semibold text-stone-900 dark:text-stone-100">
         The launchbay daemon isn&apos;t running
       </Text>
-      {cli ? (
+      {cli && transient ? (
+        <Text className="max-w-[560px] text-center text-stone-500 dark:text-stone-400">
+          Launchbay is running from its disk image, or from a temporary copy macOS made of it. Drag
+          it into Applications in Finder and open it from there, then set up the daemon: it runs
+          from inside the app, so the app needs a lasting home.
+        </Text>
+      ) : cli ? (
         <>
           <Text className="max-w-[560px] text-center text-stone-500 dark:text-stone-400">
             Set it up once and it runs at login, restarting if it stops. It takes PATH, JAVA_HOME,
-            ANDROID_HOME and your LAUNCHBAY_* settings from your login shell, so builds see the same
-            tools your terminal does. Move Launchbay to Applications first: the daemon runs from
-            inside the app.
+            ANDROID_HOME and any LAUNCHBAY_* settings from your login shell, so builds see the same
+            tools your terminal does. Settings you export in one terminal session aren&apos;t seen:
+            put them in ~/.zprofile or ~/.zshrc first (or keep upload credentials in the submit
+            profile).
           </Text>
           <Button disabled={installing} label={installing ? 'Setting up…' : 'Set up the daemon'} onPress={() => install(cli)} primary />
           {error ? <Text className="max-w-[560px] text-red-700 dark:text-red-400">{error}</Text> : null}

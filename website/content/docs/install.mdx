@@ -7,10 +7,16 @@ description: The daemon and CLI from source, then the desktop app.
 
 Get `Launchbay-<version>.dmg` from
 [GitHub Releases](https://github.com/vincentvella/launchbay/releases/latest), open it and drag
-Launchbay to Applications. It's signed with a Developer ID and notarized by Apple, so it opens
-with a double-click. On first launch, press **Set up the daemon**: the app carries its own
-`launchbay` CLI and runs `launchbay service install` from your login shell, so builds get the
-same PATH, `JAVA_HOME`, `ANDROID_HOME` and `LAUNCHBAY_*` settings as your terminal.
+Launchbay to Applications. It's signed with a Developer ID and notarized by Apple; the first time
+you open it, macOS asks you to confirm opening an app downloaded from the internet. Then press
+**Set up the daemon**: the app carries its own `launchbay` CLI and runs `launchbay service
+install` from your login shell, so builds get the same PATH, `JAVA_HOME`, `ANDROID_HOME` and
+`LAUNCHBAY_*` settings as your terminal.
+
+Open it from Applications, not from the disk image: the daemon runs from inside the app, so the
+app offers setup only once it has a lasting home. And `LAUNCHBAY_*` settings are read from your
+login shell (`~/.zprofile`, `~/.zshrc`): ones you only export in a terminal session aren't seen,
+so put them there first, or keep upload credentials in the [submit profile](/docs/settings).
 
 You still need Xcode for iOS builds, and a JDK and the Android SDK for Android ones (see
 Requirements below). The rest of this page is for building from source.
