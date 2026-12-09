@@ -998,7 +998,8 @@ fn build_android(
         println!("versionCode {n}");
     }
     step(&format!("gradle {task}"));
-    sh(cmd, &android, &env)?;
+    gradle_memory(&mut env);
+    sh_watched(cmd, &android, &env, GRADLE_SILENCE)?;
     let ext = if task.contains("bundle") {
         "aab"
     } else {
@@ -1378,7 +1379,8 @@ fn build_flutter_android(
         .to_vec();
     cmd.extend(build_number.map(|n| format!("--build-number={n}")));
     step(&format!("flutter build {kind}"));
-    sh(cmd, app, &env)?;
+    gradle_memory(&mut env);
+    sh_watched(cmd, app, &env, GRADLE_SILENCE)?;
     let built = newest_with_ext(&app.join(dir), ext)?
         .with_context(|| format!("flutter produced no .{ext} in {dir}"))?;
     let dest = out.join(built.file_name().unwrap());
@@ -1523,6 +1525,111 @@ impl PackageManager {
 
 fn step(msg: &str) {
     println!("\n==> {msg}");
+}
+
+/// What EAS Build gives Gradle. Expo's template caps it at a 2 GB heap and 512 MB of metaspace,
+/// which a larger app's Kotlin symbol processing outgrows (caliburr's release ran out and hung).
+const EAS_GRADLE_OPTS: &str =
+    "-Dorg.gradle.jvmargs=\"-Xmx4g -XX:MaxMetaspaceSize=1g -Dfile.encoding=UTF-8\"";
+
+/// EAS's Gradle memory, unless the profile's env sets its own GRADLE_OPTS.
+fn gradle_memory(env: &mut HashMap<String, String>) {
+    env.entry("GRADLE_OPTS".into())
+        .or_insert_with(|| EAS_GRADLE_OPTS.into());
+}
+
+/// How long Gradle may print nothing before it's taken to have hung.
+const GRADLE_SILENCE: std::time::Duration = std::time::Duration::from_secs(20 * 60);
+
+/// Like `sh`, for tools that can wedge instead of exiting: Gradle out of memory keeps its
+/// process alive for hours. The command runs in its own process group with its output passed
+/// through; it's stopped, and the step fails, at the first `java.lang.OutOfMemoryError` or after
+/// `silence` with no output at all.
+fn sh_watched(
+    cmd: Vec<String>,
+    cwd: &Path,
+    env: &HashMap<String, String>,
+    silence: std::time::Duration,
+) -> Result<()> {
+    use std::io::{BufRead, BufReader, Write};
+    use std::os::unix::process::CommandExt;
+    use std::sync::{Arc, Mutex};
+    use std::time::Instant;
+
+    println!("$ {}", cmd.join(" "));
+    let mut child = Command::new(&cmd[0])
+        .args(&cmd[1..])
+        .current_dir(cwd)
+        .envs(env)
+        .process_group(0)
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .spawn()
+        .with_context(|| format!("could not run {}", cmd[0]))?;
+    let last = Arc::new(Mutex::new(Instant::now()));
+    let oom = Arc::new(Mutex::new(false));
+    let pipe = |r: Box<dyn std::io::Read + Send>, err: bool| {
+        let (last, oom) = (last.clone(), oom.clone());
+        std::thread::spawn(move || {
+            for line in BufReader::new(r).split(b'\n').map_while(Result::ok) {
+                *last.lock().unwrap() = Instant::now();
+                const OOM: &[u8] = b"java.lang.OutOfMemoryError";
+                if line.windows(OOM.len()).any(|w| w == OOM) {
+                    *oom.lock().unwrap() = true;
+                }
+                let _ = if err {
+                    std::io::stderr().write_all(&[&line[..], b"\n"].concat())
+                } else {
+                    std::io::stdout().write_all(&[&line[..], b"\n"].concat())
+                };
+            }
+        })
+    };
+    let readers = [
+        pipe(Box::new(child.stdout.take().context("no stdout")?), false),
+        pipe(Box::new(child.stderr.take().context("no stderr")?), true),
+    ];
+    let pgid = child.id() as i32;
+    let stopped = loop {
+        if let Some(status) = child.try_wait()? {
+            break Ok(status);
+        }
+        let why = if *oom.lock().unwrap() {
+            Some("ran out of memory (java.lang.OutOfMemoryError above)".to_string())
+        } else if last.lock().unwrap().elapsed() > silence {
+            Some(format!(
+                "printed nothing for {} minutes",
+                silence.as_secs() / 60
+            ))
+        } else {
+            None
+        };
+        if let Some(why) = why {
+            // The whole group: gradlew's JVM and the daemon it forked.
+            unsafe { libc::killpg(pgid, libc::SIGTERM) };
+            for _ in 0..100 {
+                if child.try_wait()?.is_some() {
+                    break;
+                }
+                std::thread::sleep(std::time::Duration::from_millis(100));
+            }
+            unsafe { libc::killpg(pgid, libc::SIGKILL) };
+            let _ = child.wait();
+            break Err(why);
+        }
+        std::thread::sleep(std::time::Duration::from_millis(200));
+    };
+    for r in readers {
+        let _ = r.join();
+    }
+    match stopped {
+        Ok(status) if status.success() => Ok(()),
+        Ok(status) => bail!("{} failed ({status})", cmd[0]),
+        Err(why) => bail!(
+            "{} {why}, so it was stopped instead of left to hang",
+            cmd[0]
+        ),
+    }
 }
 
 fn sh(cmd: Vec<String>, cwd: &Path, env: &HashMap<String, String>) -> Result<()> {
@@ -2249,6 +2356,43 @@ android = { track = "beta", serviceAccountKeyPath = "play.json" }
             .unwrap_err();
         assert!(why.contains("expo-updates"), "{why}");
         assert!(release_match(&db, &args, 99, None).unwrap().is_err());
+    }
+
+    #[test]
+    fn a_wedged_build_tool_is_stopped_instead_of_left_to_hang() {
+        let env = HashMap::new();
+        let dir = std::env::temp_dir();
+        let run = |script: &str, silence: u64| {
+            sh_watched(
+                vec!["sh".into(), "-c".into(), script.into()],
+                &dir,
+                &env,
+                std::time::Duration::from_secs(silence),
+            )
+        };
+        run("echo working; echo done", 5).unwrap();
+        assert!(run("echo nope; exit 3", 5).is_err());
+        let started = std::time::Instant::now();
+        let err = run(
+            "echo 'e: [ksp] java.lang.OutOfMemoryError: Metaspace'; sleep 60",
+            30,
+        )
+        .unwrap_err();
+        assert!(format!("{err:#}").contains("ran out of memory"), "{err:#}");
+        let err = run("echo started; sleep 60", 1).unwrap_err();
+        assert!(format!("{err:#}").contains("printed nothing"), "{err:#}");
+        // Both were stopped at once, not after their 60-second sleeps.
+        assert!(started.elapsed() < std::time::Duration::from_secs(20));
+    }
+
+    #[test]
+    fn gradle_gets_eas_memory_unless_the_profile_sets_its_own() {
+        let mut env = HashMap::new();
+        gradle_memory(&mut env);
+        assert!(env["GRADLE_OPTS"].contains("MaxMetaspaceSize=1g"));
+        let mut env = HashMap::from([("GRADLE_OPTS".to_string(), "-Xmx8g".to_string())]);
+        gradle_memory(&mut env);
+        assert_eq!(env["GRADLE_OPTS"], "-Xmx8g");
     }
 
     #[test]
