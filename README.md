@@ -212,6 +212,7 @@ app's New build form has a **Release** toggle for the same thing.
 ```bash
 launchbay build --platform all --ref v1.2.0          # build a tag, branch or commit, not the working tree
 launchbay tags watch --pattern 'v*' --submit         # build (and upload) every new matching tag
+launchbay tags watch --pattern 'v*' --release        # release each new tag: OTA update if native is unchanged
 launchbay tags ls
 launchbay tags unwatch --pattern 'v*'
 ```
@@ -220,7 +221,9 @@ launchbay tags unwatch --pattern 'v*'
 files stay out, and its settings come from that commit's own eas.json or launchbay.toml. A watch
 remembers the tags that match when it's made as already built; the daemon then runs `git fetch
 --tags` for each watched app at start and every 5 minutes, and queues a `--ref` build of each new
-match (with `--platform`, `--profile` and `--submit` from the watch), once. Watches are in
+match (with `--platform`, `--profile` and `--submit` from the watch), once. With `--release`, each
+new tag goes through [`launchbay release`](#release-build-or-ota-update) instead: an OTA update when
+the native layer hasn't changed since a successful build, else a build. Watches are in
 `~/.launchbay/tag-watches.json`, handled tags in `tag-seen.json`.
 
 ## Promote

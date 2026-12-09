@@ -182,10 +182,19 @@ kill "$DPID"; wait "$DPID" 2>/dev/null || true
 start
 sleep 1
 [ "$(jobs_at v1.1.0)" = 1 ] || fail "a handled tag was built again after a restart"
+# A --release watch queues releases.
+grep -q "release" <<<"$(lb tags watch --project "$P" --platform android --release)" || true
+grep -q -- "--release" <<<"$(lb tags ls)" || fail "tags ls doesn't show --release"
+g commit -q --allow-empty -m three; g tag v1.2.0
+kill "$DPID"; wait "$DPID" 2>/dev/null || true
+start
+for _ in $(seq 50); do [ "$(jobs_at v1.2.0)" = 1 ] && break; sleep 0.1; done
+[ "$(lb ls --json | jq -r '[.[] | select(.cmd | index("v1.2.0") != null) | .cmd | index("--release") != null] | .[0]')" = true ] \
+  || fail "a --release watch queued a plain build"
 lb tags unwatch --project "$P"
 [ -z "$(lb tags ls)" ] || fail "unwatch left a watch"
 rm -rf "$P"
-ok "tag watches build each new matching tag once, not old ones or other patterns"
+ok "tag watches build each new matching tag once, not old ones or other patterns; --release watches release"
 
 # /screenshots checks launchbay.json up front.
 P=$(mktemp -d)

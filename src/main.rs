@@ -65,6 +65,10 @@ enum TagsAction {
         /// Queue a store upload of each build when it succeeds
         #[arg(long)]
         submit: bool,
+        /// Run each tag as a release: an OTA update when the native layer is unchanged since a
+        /// successful build, else a build (see `launchbay release`)
+        #[arg(long)]
+        release: bool,
         /// The app's directory (defaults to the current one)
         #[arg(long)]
         project: Option<PathBuf>,
@@ -415,6 +419,7 @@ fn main() -> Result<()> {
                     platform,
                     profile,
                     submit,
+                    release,
                     project,
                 } => {
                     let project = here(project)?;
@@ -427,6 +432,7 @@ fn main() -> Result<()> {
                             platform,
                             profile,
                             submit,
+                            release,
                             baseline: vec![],
                         },
                     )?;
@@ -441,8 +447,9 @@ fn main() -> Result<()> {
                 TagsAction::Ls => {
                     for w in tags::list(&home()) {
                         let submit = if w.submit { " --submit" } else { "" };
+                        let release = if w.release { " --release" } else { "" };
                         println!(
-                            "{}  {}  --platform {} --profile {}{submit}",
+                            "{}  {}  --platform {} --profile {}{submit}{release}",
                             w.project, w.pattern, w.platform, w.profile
                         );
                     }
