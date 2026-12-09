@@ -70,6 +70,13 @@ so overlapping builds don't mix), prints them at the end of the log, and the His
 latest hit rate per kind.
 Dependencies come from the package manager's own global cache.
 
+Gradle gets the memory EAS gives it (`GRADLE_OPTS` with a 4 GB heap and 1 GB of metaspace) rather
+than the 2 GB / 512 MB cap Expo's template writes into `gradle.properties`, unless the build
+profile's `env` sets its own `GRADLE_OPTS`. A Gradle run (Flutter's included) that reports
+`java.lang.OutOfMemoryError`, or prints nothing for 20 minutes, is stopped and the build fails,
+rather than leaving a wedged JVM to hold the lane for hours. Stopping a job (this, or `launchbay cancel`) signals its
+whole process tree, Gradle's daemon included, which leaves the job's process group.
+
 After installing dependencies (before prebuild), an Expo build records its platform's native
 fingerprint (`@expo/fingerprint`, which comes with Expo) and, for an app with expo-updates, the
 runtime version that decides which OTA updates it takes. Both show under the job in `launchbay ls`

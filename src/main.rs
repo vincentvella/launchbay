@@ -2,6 +2,7 @@ mod build;
 mod daemon;
 mod db;
 mod listing;
+mod procs;
 mod prune;
 mod screenshots;
 mod secrets;
