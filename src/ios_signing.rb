@@ -14,7 +14,8 @@ project_path, team, config, kind = ARGV
 KINDS = %w[app-store ad-hoc development enterprise]
 abort "usage: ios_signing.rb <xcodeproj> <team> <configuration> <#{KINDS.join("|")}>" unless KINDS.include?(kind)
 
-installed = `security find-identity -v -p codesigning`.upcase
+# `-v` still lists a revoked certificate (marked CSSMERR_TP_CERT_REVOKED); a profile for one can't sign.
+installed = `security find-identity -v -p codesigning`.lines.reject { |l| l.include?("CSSMERR") }.join.upcase
 
 dir = File.expand_path("~/Library/Developer/Xcode/UserData/Provisioning Profiles")
 profiles = Dir.glob(File.join(dir, "*.mobileprovision")).filter_map do |path|
@@ -81,7 +82,7 @@ project.native_targets.each do |target|
   hint = kind == "development" ? "Xcode makes one when it runs the app on a registered device" : "`appsign install` fetches it"
   abort "no installed #{kind} profile for #{bundle} (team #{team}); #{hint}" unless found
   has_cert, _, _, uuid, sha1, name, xcode_managed = found
-  abort "the #{kind} profile for #{bundle} (#{name}) is for a certificate this Mac doesn't have" if has_cert.zero?
+  abort "the #{kind} profile for #{bundle} (#{name}) is for a certificate this Mac doesn't have, or one that's been revoked or expired; make a new profile for this Mac's certificate" if has_cert.zero?
   warn "#{target.name}: #{bundle} -> #{name} (#{uuid})"
   settings["DEVELOPMENT_TEAM"] = team
   # Expo's template sets an sdk-conditional identity that would win over the plain one.
