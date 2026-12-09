@@ -19,6 +19,9 @@ pub struct BuildArgs {
     pub apk: bool,
     /// Build this tag, branch or commit (its committed files) instead of the working tree.
     pub git_ref: Option<String>,
+    /// Build only if the native layer changed since a successful build of this app, platform and
+    /// profile; otherwise publish the JS as an OTA update to the profile's channel.
+    pub release: bool,
 }
 
 /// The subset of an eas.json build profile launchbay honours.
@@ -204,7 +207,8 @@ fn check_free_space(home: &Path, need: u64) -> Result<()> {
     Ok(())
 }
 
-pub fn run(a: BuildArgs) -> Result<PathBuf> {
+/// The build's artifact, or None when a release published an OTA update instead.
+pub fn run(a: BuildArgs) -> Result<Option<PathBuf>> {
     let job = std::env::var("LAUNCHBAY_JOB_ID")
         .context("run-build is meant to be started by the daemon")?;
     let home = crate::home();
@@ -213,12 +217,9 @@ pub fn run(a: BuildArgs) -> Result<PathBuf> {
     let mut profile = profile_from(&raw)?;
     profile.simulator |= a.simulator;
     profile.apk |= a.apk;
-    let build_number =
-        if auto_increment(&raw, &a.platform) && !profile.simulator && a.platform != "web" {
-            Some(next_build_number(&a)?)
-        } else {
-            None
-        };
+    if a.release && profile.simulator {
+        bail!("a release is for devices: it can't be a simulator build");
+    }
 
     // Build from a private copy so an iOS and an Android build of the same app can run at once
     // without fighting over node_modules, and the user's tree never gets build output.
@@ -290,9 +291,33 @@ pub fn run(a: BuildArgs) -> Result<PathBuf> {
     }
 
     // Before prebuild, as expo-updates computes it: generated native folders aren't inputs.
-    if js && (a.platform == "ios" || a.platform == "android") {
-        record_native_identity(&app, &work, &a.platform, &env, &home, &job);
+    let identity = if js && (a.platform == "ios" || a.platform == "android") {
+        record_native_identity(&app, &work, &a.platform, &env, &home, &job)
+    } else {
+        None
+    };
+    if a.release {
+        let db = crate::db::Db::open(&home.join("launchbay.db"))?;
+        match release_match(&db, &a, job.parse()?, identity.as_ref())? {
+            Ok(build) => {
+                let Some((pm, _)) = &pm else {
+                    bail!("an OTA update needs a JS app");
+                };
+                step(&format!(
+                    "Native layer unchanged since job {build}: publishing an OTA update instead of building"
+                ));
+                publish_update(&app, pm, &a, &profile, &env)?;
+                return Ok(None);
+            }
+            Err(why) => step(&format!("Building: {why}")),
+        }
     }
+    let build_number =
+        if auto_increment(&raw, &a.platform) && !profile.simulator && a.platform != "web" {
+            Some(next_build_number(&a)?)
+        } else {
+            None
+        };
 
     // Same rule as EAS: a committed native folder means a bare project, so don't regenerate it.
     let native = if a.platform == "ios" {
@@ -375,7 +400,7 @@ pub fn run(a: BuildArgs) -> Result<PathBuf> {
         let id: i64 = job.parse()?;
         crate::db::Db::open(&home.join("launchbay.db"))?.set_ccache(id, hits, misses)?;
     }
-    Ok(artifact)
+    Ok(Some(artifact))
 }
 
 /// What EAS Build does with a profile's `channel`: the native expo-updates config gets an
@@ -1150,10 +1175,10 @@ fn record_native_identity(
     env: &HashMap<String, String>,
     home: &Path,
     job: &str,
-) {
+) -> Option<(String, Option<String>)> {
     let stored = native_identity(app, root, platform, env).and_then(|found| {
         let Some((hash, runtime)) = found else {
-            return Ok(());
+            return Ok(None);
         };
         match &runtime {
             Some(r) => println!("native fingerprint {hash}, runtime version {r}"),
@@ -1163,11 +1188,98 @@ fn record_native_identity(
             job.parse()?,
             &hash,
             runtime.as_deref(),
-        )
+        )?;
+        Ok(Some((hash, runtime)))
     });
-    if let Err(e) = stored {
+    stored.unwrap_or_else(|e| {
         println!("note: couldn't record the native fingerprint: {e:#}");
-    }
+        None
+    })
+}
+
+/// For a release: the id of an earlier successful device build of this app, platform and
+/// profile with the same native fingerprint and runtime version (so an OTA update reaches it),
+/// or why there's no such build and this one has to build.
+fn release_match(
+    db: &crate::db::Db,
+    a: &BuildArgs,
+    this_job: i64,
+    identity: Option<&(String, Option<String>)>,
+) -> Result<std::result::Result<i64, String>> {
+    let Some((fingerprint, runtime)) = identity else {
+        return Ok(Err("no native fingerprint (not an Expo app?)".into()));
+    };
+    let Some(runtime) = runtime else {
+        return Ok(Err(
+            "the app has no expo-updates, so it can't take an OTA update".into(),
+        ));
+    };
+    let project = a.project.to_string_lossy();
+    let arg = |cmd: &[String], name: &str| {
+        cmd.iter()
+            .position(|c| c == name)
+            .and_then(|i| cmd.get(i + 1))
+            .cloned()
+    };
+    let found = db
+        .builds_with_fingerprint(&project, fingerprint)?
+        .into_iter()
+        .find(|j| {
+            j.id != this_job
+                && j.status == "succeeded"
+                && j.runtime_version.as_deref() == Some(runtime.as_str())
+                && j.cmd.get(1).map(String::as_str) == Some("run-build")
+                && arg(&j.cmd, "--platform").as_deref() == Some(a.platform.as_str())
+                && arg(&j.cmd, "--profile").as_deref() == Some(a.profile.as_str())
+                && !j.cmd.iter().any(|c| c == "--simulator")
+        });
+    Ok(match found {
+        Some(j) => Ok(j.id),
+        None => Err(format!(
+            "no earlier successful {} {} build with native fingerprint {fingerprint}",
+            a.platform, a.profile
+        )),
+    })
+}
+
+/// `eas update` for the release's platform, to the build profile's channel, from the build's
+/// installed copy. Needs eas-cli to be logged in, or EXPO_TOKEN (`launchbay secret set EXPO_TOKEN`).
+fn publish_update(
+    app: &Path,
+    pm: &PackageManager,
+    a: &BuildArgs,
+    p: &Profile,
+    env: &HashMap<String, String>,
+) -> Result<()> {
+    let channel = p.channel.as_deref().with_context(|| {
+        format!(
+            "the {} profile has no channel, so there's nowhere to publish the update; set `channel` in it",
+            a.profile
+        )
+    })?;
+    let message = format!(
+        "launchbay release {}",
+        a.git_ref.as_deref().unwrap_or("of the working tree")
+    );
+    let mut cmd = pm.dlx("eas-cli@latest");
+    cmd.extend(
+        [
+            "update",
+            "--channel",
+            channel,
+            "--platform",
+            &a.platform,
+            "--message",
+            &message,
+            "--non-interactive",
+        ]
+        .map(String::from),
+    );
+    step(&format!(
+        "eas update --channel {channel} --platform {}",
+        a.platform
+    ));
+    sh(cmd, app, env)
 }
 
 /// A Flutter app: a pubspec.yaml that depends on the Flutter SDK.
@@ -1379,6 +1491,20 @@ impl PackageManager {
                 "--frozen-lockfile".into(),
             ],
         }
+    }
+
+    /// Runs a package that isn't a dependency, fetched on demand.
+    fn dlx(&self, package: &str) -> Vec<String> {
+        let pre: &[&str] = match self {
+            Self::Bun => &["bunx"],
+            Self::Pnpm => &["pnpm", "dlx"],
+            Self::Yarn => &["yarn", "dlx"],
+            Self::Npm => &["npx", "--yes"],
+        };
+        pre.iter()
+            .map(|s| s.to_string())
+            .chain([package.to_string()])
+            .collect()
     }
 
     fn exec(&self, bin: &str) -> Vec<String> {
@@ -2028,6 +2154,101 @@ android = { track = "beta", serviceAccountKeyPath = "play.json" }
         )
         .unwrap();
         assert!(is_flutter(&app.0));
+    }
+
+    #[test]
+    fn a_release_updates_only_over_a_matching_successful_device_build() {
+        let db = crate::db::Db::open(Path::new(":memory:")).unwrap();
+        let build = |platform: &str, profile: &str, extra: &[&str]| -> Vec<String> {
+            [
+                "lb",
+                "run-build",
+                "--platform",
+                platform,
+                "--profile",
+                profile,
+            ]
+            .iter()
+            .chain(extra)
+            .map(|s| s.to_string())
+            .collect()
+        };
+        let add = |cmd: Vec<String>, status: &str, fp: &str, rt: Option<&str>| -> i64 {
+            let j = db.insert("android", &cmd, "/app", None, 1).unwrap();
+            db.set_fingerprint(j.id, fp, rt).unwrap();
+            db.finish(j.id, status, Some(0), None, 2).unwrap();
+            j.id
+        };
+        let args = BuildArgs {
+            platform: "android".into(),
+            profile: "production".into(),
+            project: PathBuf::from("/app"),
+            simulator: false,
+            apk: false,
+            git_ref: None,
+            release: true,
+        };
+        let id = |fp: &str, rt: Option<&str>| (fp.to_string(), rt.map(String::from));
+        // Lookalikes that mustn't count: failed, simulator, another platform or profile, and one
+        // whose runtime version differs (an update wouldn't reach it).
+        add(
+            build("android", "production", &[]),
+            "failed",
+            "F",
+            Some("F"),
+        );
+        add(
+            build("ios", "production", &["--simulator"]),
+            "succeeded",
+            "F",
+            Some("F"),
+        );
+        add(build("ios", "production", &[]), "succeeded", "F", Some("F"));
+        add(
+            build("android", "preview", &[]),
+            "succeeded",
+            "F",
+            Some("F"),
+        );
+        add(
+            build("android", "production", &[]),
+            "succeeded",
+            "F",
+            Some("old"),
+        );
+        assert!(
+            release_match(&db, &args, 99, Some(&id("F", Some("F"))))
+                .unwrap()
+                .is_err()
+        );
+
+        let good = add(
+            build("android", "production", &["--release"]),
+            "succeeded",
+            "F",
+            Some("F"),
+        );
+        assert_eq!(
+            release_match(&db, &args, 99, Some(&id("F", Some("F")))).unwrap(),
+            Ok(good)
+        );
+        // The job being decided doesn't match itself.
+        assert!(
+            release_match(&db, &args, good, Some(&id("F", Some("F"))))
+                .unwrap()
+                .is_err()
+        );
+        // A changed fingerprint builds; so does an app without expo-updates or a fingerprint.
+        assert!(
+            release_match(&db, &args, 99, Some(&id("G", Some("G"))))
+                .unwrap()
+                .is_err()
+        );
+        let why = release_match(&db, &args, 99, Some(&id("F", None)))
+            .unwrap()
+            .unwrap_err();
+        assert!(why.contains("expo-updates"), "{why}");
+        assert!(release_match(&db, &args, 99, None).unwrap().is_err());
     }
 
     #[test]

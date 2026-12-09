@@ -277,6 +277,7 @@ async fn tag_loop(d: S) {
                         notes_language: None,
                         at: None,
                         git_ref: Some(tag.to_string()),
+                        release: false,
                     },
                 )
                 .map(|_| ())
@@ -535,6 +536,9 @@ struct NewBuild {
     at: Option<String>,
     /// Build this tag, branch or commit instead of the working tree.
     git_ref: Option<String>,
+    /// Build only if the native layer changed, else publish an OTA update.
+    #[serde(default)]
+    release: bool,
 }
 
 /// Queues one build job per platform, each on its platform's lane. Profiles are checked here so
@@ -572,6 +576,9 @@ fn queue_builds(d: &S, b: NewBuild) -> ApiResult<Vec<Job>> {
     if let Some(r) = &b.git_ref {
         crate::build::resolve_ref(&project, r).map_err(|e| bad(format!("{e:#}")))?;
     }
+    if b.release && b.simulator {
+        return Err(bad("a release is for devices, not the simulator"));
+    }
     let at = parse_at(b.at.as_deref())?;
     let (exe, project) = (exe()?, project.to_string_lossy().into_owned());
     let mut jobs = Vec::new();
@@ -600,6 +607,9 @@ fn queue_builds(d: &S, b: NewBuild) -> ApiResult<Vec<Job>> {
         }
         if let Some(r) = &b.git_ref {
             cmd.extend(["--git-ref".into(), r.clone()]);
+        }
+        if b.release {
+            cmd.push("--release".into());
         }
         jobs.push(insert_job(d, p, &cmd, &project, at)?);
     }

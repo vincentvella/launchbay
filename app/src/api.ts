@@ -44,6 +44,8 @@ export interface NewBuild {
   platform: 'all' | 'android' | 'ios';
   profile: string;
   project: string;
+  /** Build only when the native layer changed since a successful build, else publish an OTA update. */
+  release: boolean;
   simulator: boolean;
   submit: boolean;
 }

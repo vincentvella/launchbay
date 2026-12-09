@@ -34,6 +34,12 @@ Times for `--at`: `+10m`, `+2h`, `21:30`, `"2026-11-20 21:30"` or RFC 3339.
 | `--at T` | When to start. |
 | `--ref REF` | Build this tag, branch or commit from git instead of the working tree. |
 
+## Release
+
+`launchbay release --platform ios|android|all` builds each platform whose native fingerprint
+changed since its last successful build, and publishes an OTA update (`eas update`) for the rest.
+Options as for build, minus `--simulator`. See [Builds](/docs/builds#release-build-or-ota-update).
+
 ## Release tags
 
 | Command | What it does |

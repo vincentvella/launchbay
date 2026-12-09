@@ -29,6 +29,7 @@ export function NewBuildForm({ onQueued, token }: Props) {
     platform: 'all',
     profile: 'production',
     project: '',
+    release: false,
     simulator: false,
     submit: false,
   });
@@ -100,11 +101,25 @@ export function NewBuildForm({ onQueued, token }: Props) {
         />
       </View>
       <View className="flex-row items-center gap-4">
-        <Toggle label="iOS simulator" onChange={(simulator) => update({ simulator })} value={build.simulator} />
+        <Toggle
+          label="Release (OTA update if native is unchanged)"
+          onChange={(release) => update({ release, simulator: release ? false : build.simulator })}
+          value={build.release}
+        />
+        <Toggle
+          label="iOS simulator"
+          onChange={(simulator) => update({ simulator, release: simulator ? false : build.release })}
+          value={build.simulator}
+        />
         <Toggle label="Android APK" onChange={(apk) => update({ apk })} value={build.apk} />
         <Toggle label="Submit when built" onChange={(on) => update({ submit: on })} value={build.submit} />
         <View className="ml-auto">
-          <Button disabled={busy || !build.project} label="Queue build" onPress={submit} primary />
+          <Button
+            disabled={busy || !build.project}
+            label={build.release ? 'Queue release' : 'Queue build'}
+            onPress={submit}
+            primary
+          />
         </View>
       </View>
       {build.submit && (
