@@ -289,6 +289,11 @@ pub fn run(a: BuildArgs) -> Result<PathBuf> {
         sh(pm.install(), pm_dir, &env)?;
     }
 
+    // Before prebuild, as expo-updates computes it: generated native folders aren't inputs.
+    if js && (a.platform == "ios" || a.platform == "android") {
+        record_native_identity(&app, &work, &a.platform, &env, &home, &job);
+    }
+
     // Same rule as EAS: a committed native folder means a bare project, so don't regenerate it.
     let native = if a.platform == "ios" {
         "ios"
@@ -1061,6 +1066,110 @@ fn upload_key(project: &Path) -> Result<Option<(String, UploadKey)>> {
 }
 
 /// Replaces the number on the first `versionCode N` line (Groovy DSL, as Expo's template writes it).
+/// `node_modules/<package>/<file>` from the app up to the workdir root (monorepos hoist).
+fn node_module_file(app: &Path, root: &Path, package: &str, file: &str) -> Option<PathBuf> {
+    for dir in app.ancestors() {
+        let p = dir.join("node_modules").join(package).join(file);
+        if p.is_file() {
+            return Some(p);
+        }
+        if dir == root {
+            break;
+        }
+    }
+    None
+}
+
+/// Runs a package's CLI with node and parses the JSON it prints.
+fn node_json(
+    cli: &Path,
+    args: &[&str],
+    app: &Path,
+    env: &HashMap<String, String>,
+) -> Result<Value> {
+    let out = Command::new("node")
+        .arg(cli)
+        .args(args)
+        .current_dir(app)
+        .envs(env)
+        .stderr(std::process::Stdio::null())
+        .output()
+        .context("could not run node")?;
+    if !out.status.success() {
+        bail!(
+            "{} {} failed ({})",
+            cli.display(),
+            args.join(" "),
+            out.status
+        );
+    }
+    serde_json::from_slice(&out.stdout).context("its output isn't JSON")
+}
+
+/// The app's native fingerprint for `platform` (@expo/fingerprint, which comes with Expo) and,
+/// when it uses expo-updates, the runtime version that decides which OTA updates a build takes.
+fn native_identity(
+    app: &Path,
+    root: &Path,
+    platform: &str,
+    env: &HashMap<String, String>,
+) -> Result<Option<(String, Option<String>)>> {
+    let Some(cli) = node_module_file(app, root, "@expo/fingerprint", "bin/cli.js") else {
+        return Ok(None);
+    };
+    let fp = node_json(
+        &cli,
+        &["fingerprint:generate", "--platform", platform],
+        app,
+        env,
+    )?;
+    let hash = fp["hash"]
+        .as_str()
+        .context("no hash in the fingerprint")?
+        .to_string();
+    let runtime = match node_module_file(app, root, "expo-updates", "bin/cli.js") {
+        Some(cli) => node_json(
+            &cli,
+            &["runtimeversion:resolve", "--platform", platform],
+            app,
+            env,
+        )?["runtimeVersion"]
+            .as_str()
+            .map(String::from),
+        None => None,
+    };
+    Ok(Some((hash, runtime)))
+}
+
+/// Logs the build's native fingerprint and runtime version and stores them on the job. A failure
+/// here is reported, never fatal: the build itself doesn't depend on them.
+fn record_native_identity(
+    app: &Path,
+    root: &Path,
+    platform: &str,
+    env: &HashMap<String, String>,
+    home: &Path,
+    job: &str,
+) {
+    let stored = native_identity(app, root, platform, env).and_then(|found| {
+        let Some((hash, runtime)) = found else {
+            return Ok(());
+        };
+        match &runtime {
+            Some(r) => println!("native fingerprint {hash}, runtime version {r}"),
+            None => println!("native fingerprint {hash}"),
+        }
+        crate::db::Db::open(&home.join("launchbay.db"))?.set_fingerprint(
+            job.parse()?,
+            &hash,
+            runtime.as_deref(),
+        )
+    });
+    if let Err(e) = stored {
+        println!("note: couldn't record the native fingerprint: {e:#}");
+    }
+}
+
 /// A Flutter app: a pubspec.yaml that depends on the Flutter SDK.
 fn is_flutter(app: &Path) -> bool {
     fs::read_to_string(app.join("pubspec.yaml")).is_ok_and(|p| {

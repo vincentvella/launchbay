@@ -15,6 +15,9 @@ export interface Job {
   /** Set on Android builds when ccache ran: native compiles served from the cache, and run fresh. */
   ccache_hits?: number | null;
   ccache_misses?: number | null;
+  /** Expo builds: the native fingerprint, and the runtime version expo-updates resolved. */
+  fingerprint?: string | null;
+  runtime_version?: string | null;
   cmd: string[];
   created_at: number;
   cwd: string;

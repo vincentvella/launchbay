@@ -70,6 +70,12 @@ so overlapping builds don't mix), prints them at the end of the log, and the His
 latest hit rate per kind.
 Dependencies come from the package manager's own global cache.
 
+After installing dependencies (before prebuild), an Expo build records its platform's native
+fingerprint (`@expo/fingerprint`, which comes with Expo) and, for an app with expo-updates, the
+runtime version that decides which OTA updates it takes. Both show under the job in `launchbay ls`
+and the app. They're computed in the build's fresh copy, so they follow the lockfile, not whatever
+is in your checkout's `node_modules`.
+
 A build fails at once if the volume holding `~/.launchbay` has less than 10 GB free, instead of
 running out partway through Xcode or Gradle; `launchbay prune` frees old artifacts and logs.
 
