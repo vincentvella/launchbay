@@ -3,9 +3,9 @@
   "version": "1.0.0",
   "main": "index.ts",
   "dependencies": {
-    "basalt-appkit": "^0.2.14",
-    "basalt-core": "^0.2.14",
-    "basalt-subprocess": "0.2.14",
+    "basalt-appkit": "^0.2.15",
+    "basalt-core": "^0.2.15",
+    "basalt-subprocess": "0.2.15",
     "expo": "~58.0.26",
     "expo-status-bar": "~58.0.5",
     "react": "19.3.0",
