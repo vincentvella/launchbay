@@ -73,6 +73,7 @@ are ignored.
 | `distribution` | `internal` exports an ad hoc build (iOS) instead of App Store. |
 | `developmentClient` | With `distribution: internal`, a development export, and a Debug build unless overridden. |
 | `channel` | EAS Update channel: the build asks expo-updates for this channel's updates (`expo-channel-name` header), as on EAS. Needs expo-updates configured. |
+| `environment` | The EAS environment whose variables the build gets, for an app linked to EAS (`extra.eas.projectId`), pulled with `eas env:pull` as EAS Build loads them. Defaults as on EAS: `development` for a development client, `preview` for internal distribution, else `production`. The profile's `env` and `launchbay secret` values win over it. Secret-visibility variables can't leave EAS, so the build log names any that aren't set; give those with `launchbay secret set`. Needs `eas login`, or an `EXPO_TOKEN` secret. |
 | `autoIncrement` | Build number one past the highest the store has. `ios.autoIncrement` and `android.autoIncrement` override it per platform. |
 | `ios.simulator` | Build a simulator `.app`, no signing. |
 | `ios.buildConfiguration` | Xcode configuration, default `Release`. |
