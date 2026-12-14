@@ -855,7 +855,6 @@ pub struct PromoteArgs {
     /// android: internal, alpha, beta, production or a custom track; ios: app-store
     #[arg(long)]
     pub to: String,
-    /// android: take the newest release on this track
     /// android: the track to promote from: its newest release, or with --version-code that
     /// release (keeping its name and notes)
     #[arg(long, default_value = "internal")]
