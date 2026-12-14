@@ -40,6 +40,10 @@ pub fn platform_of(path: &Path) -> Result<&'static str> {
 pub fn run(a: SubmitArgs) -> Result<()> {
     let profile = crate::build::load_section(&a.project, "submit", &a.profile)?;
     if a.launch_test {
+        // iOS's test is a whole simulator build: fail on missing credentials before it, not after.
+        if platform_of(&a.path)? == "ios" {
+            asc_credentials(&profile["ios"])?;
+        }
         crate::launch_test::run(&a.path, &a.project, a.source.as_ref())?;
     }
     match platform_of(&a.path)? {
