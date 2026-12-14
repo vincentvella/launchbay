@@ -15,10 +15,14 @@ Each build job:
    `~/.launchbay/work/<app>-<hash>-<platform>-<n>`, so iOS and Android builds of one app run side by
    side. The path is the same for every build of that app and platform (a second slot when two
    overlap), which keeps native compiles cacheable. Ignored files such as `.env.local` are not
-   copied; put build env in the eas.json profile.
-2. Installs dependencies from the lockfile (bun, pnpm, yarn or npm, frozen).
-3. Runs `expo prebuild` unless the native folder is committed (a bare project), same rule as EAS.
-4. iOS: `xcodebuild archive` + `-exportArchive`, or a simulator build. Every app and extension
+   copied; put build env in the eas.json profile, `launchbay secret`, or EAS.
+2. Gathers the build's environment: the profile's `env`, then the app's `launchbay secret` values,
+   then, for an app linked to EAS, the variables of its EAS environment (`eas env:pull`, the
+   profile's `environment`; see [settings](/docs/settings)), each filling in what the earlier ones
+   left unset.
+3. Installs dependencies from the lockfile (bun, pnpm, yarn or npm, frozen).
+4. Runs `expo prebuild` unless the native folder is committed (a bare project), same rule as EAS.
+5. iOS: `xcodebuild archive` + `-exportArchive`, or a simulator build. Every app and extension
    target gets an installed profile for its bundle id and that profile's certificate from the
    login keychain, the same material `appsign install` puts on the Mac. The profile kind follows
    the eas.json profile: App Store by default, ad hoc for `distribution: internal`, development for
@@ -36,7 +40,7 @@ Each build job:
    app gets its own key. Without one, `LAUNCHBAY_ANDROID_KEYSTORE`, `_KEYSTORE_PASSWORD`,
    `_KEY_ALIAS` (and optionally `_KEY_PASSWORD`) on the daemon are used; without those, the
    project's own release config, which for the Expo template is the debug key.
-5. Copies the artifact to `~/.launchbay/artifacts/<job>/`; the workdir is deleted when the build ends.
+6. Copies the artifact to `~/.launchbay/artifacts/<job>/`; the workdir is deleted when the build ends.
 
 Like EAS, a build runs the app's `package.json` lifecycle scripts if it has them:
 `eas-build-pre-install` before step 2, `eas-build-post-install` after steps 2 and 3, then

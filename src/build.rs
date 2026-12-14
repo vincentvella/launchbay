@@ -36,6 +36,9 @@ pub struct Profile {
     pub ios_export: IosExport,
     /// The EAS Update channel the build asks expo-updates for.
     pub channel: Option<String>,
+    /// The EAS environment whose variables the build gets: `environment`, else EAS's default for
+    /// the profile (development for a development client, preview for internal, else production).
+    pub environment: String,
 }
 
 /// How a device build is signed and exported, from eas.json: `ios.enterpriseProvisioning:
@@ -138,6 +141,16 @@ fn profile_from(p: &Value) -> Result<Profile> {
             .or(dev_client.then(|| ":app:assembleDebug".into())),
         ios_export,
         channel: s(&p["channel"]),
+        environment: s(&p["environment"]).unwrap_or_else(|| {
+            if dev_client {
+                "development"
+            } else if internal {
+                "preview"
+            } else {
+                "production"
+            }
+            .into()
+        }),
     })
 }
 
@@ -263,6 +276,15 @@ pub fn run(a: BuildArgs) -> Result<Option<PathBuf>> {
     // Secrets fill in what the profile's env doesn't set.
     for (name, value) in crate::secrets::values(&home, &a.project)? {
         env.entry(name).or_insert(value);
+    }
+    // Then, as on EAS, the app's EAS environment: the 1.2.1 caliburr builds went out without
+    // their Supabase URL because launchbay never read it, and crashed on launch.
+    if app.join("eas.json").is_file()
+        && crate::submit::app_json(&a.project, "/expo/extra/eas/projectId").is_some()
+    {
+        for (name, value) in eas_env(&a.project, &profile.environment, &env, &home, &job)? {
+            env.entry(name).or_insert(value);
+        }
     }
     env.insert("CI".into(), "1".into());
     // Lets an app config leave dev-only plugins out; EAS_BUILD did that on EAS.
@@ -1283,6 +1305,96 @@ fn publish_update(
     sh(cmd, app, env)
 }
 
+/// The EAS environment's variables, from `eas env:pull` (run in the user's checkout, which has the
+/// dependencies to resolve the app config). Values are never printed. Secret-visibility variables
+/// can't leave EAS's servers, so any of those not set some other way is named in the log.
+fn eas_env(
+    project: &Path,
+    environment: &str,
+    env: &HashMap<String, String>,
+    home: &Path,
+    job: &str,
+) -> Result<Vec<(String, String)>> {
+    step(&format!("Pulling the EAS {environment} environment"));
+    let file = home.join("work").join(format!("eas-env-{job}"));
+    let out = Command::new("bunx")
+        .args(["eas-cli@latest", "env:pull", "--non-interactive"])
+        .args(["--environment", environment, "--path"])
+        .arg(&file)
+        .current_dir(project)
+        .envs(env)
+        .output();
+    let text = fs::read_to_string(&file);
+    let _ = fs::remove_file(&file);
+    let out = out.context("could not run bunx eas-cli")?;
+    let log =
+        String::from_utf8_lossy(&out.stdout).into_owned() + &String::from_utf8_lossy(&out.stderr);
+    if !out.status.success() {
+        bail!(
+            "eas env:pull failed, so the build would miss the app's EAS variables. Log in with \
+             `eas login`, or `launchbay secret set EXPO_TOKEN`:\n{}",
+            log.trim()
+        );
+    }
+    let vars = parse_dotenv(&text?);
+    let missing: Vec<&str> = secret_only(&log)
+        .into_iter()
+        .filter(|n| !env.contains_key(*n))
+        .collect();
+    println!(
+        "{} variables: {}",
+        vars.len(),
+        vars.iter()
+            .map(|(k, _)| k.as_str())
+            .collect::<Vec<_>>()
+            .join(", ")
+    );
+    if !missing.is_empty() {
+        println!(
+            "warning: {} secret on EAS and can't be pulled; set it with `launchbay secret set`: {}",
+            if missing.len() == 1 {
+                "this is"
+            } else {
+                "these are"
+            },
+            missing.join(", ")
+        );
+    }
+    Ok(vars)
+}
+
+/// `KEY=value` lines, with `#` comments and blank lines skipped and one pair of quotes removed.
+fn parse_dotenv(text: &str) -> Vec<(String, String)> {
+    text.lines()
+        .filter_map(|l| l.trim().split_once('='))
+        .filter(|(k, _)| crate::secrets::valid_name(k.trim()))
+        .map(|(k, v)| {
+            let v = v.trim();
+            let v = ['"', '\'']
+                .iter()
+                .find_map(|q| v.strip_prefix(*q)?.strip_suffix(*q))
+                .unwrap_or(v);
+            (k.trim().to_string(), v.to_string())
+        })
+        .collect()
+}
+
+/// The names eas-cli says it couldn't pull: "... in your .env file: A, B."
+fn secret_only(log: &str) -> Vec<&str> {
+    log.lines()
+        .find_map(|l| l.split_once("in your .env file:"))
+        .map(|(_, names)| {
+            names
+                .trim()
+                .trim_end_matches('.')
+                .split(',')
+                .map(str::trim)
+                .filter(|n| !n.is_empty())
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
 /// A Flutter app: a pubspec.yaml that depends on the Flutter SDK.
 fn is_flutter(app: &Path) -> bool {
     fs::read_to_string(app.join("pubspec.yaml")).is_ok_and(|p| {
@@ -1871,6 +1983,38 @@ mod tests {
     }
 
     #[test]
+    fn eas_env_pull_output_is_read_without_its_comments() {
+        let vars =
+            parse_dotenv("# Environment: production\n\nA=1\nB=\"two words\"\nC='x=y'\n# D=no\n");
+        assert_eq!(
+            vars,
+            [("A", "1"), ("B", "two words"), ("C", "x=y")]
+                .map(|(k, v)| (k.to_string(), v.to_string()))
+        );
+        let log = "Pulled ...\n\nThe following variables have the secret visibility and can't be \
+                   read outside of EAS servers. Set their values manually in your .env file: \
+                   GOOGLE_SERVICES_FILE, X.\n";
+        assert_eq!(secret_only(log), ["GOOGLE_SERVICES_FILE", "X"]);
+        assert!(secret_only("Pulled.").is_empty());
+    }
+
+    #[test]
+    fn a_profile_gets_eas_default_environment() {
+        let env = |p: &str| {
+            profile_from(&serde_json::from_str(p).unwrap())
+                .unwrap()
+                .environment
+        };
+        assert_eq!(env("{}"), "production");
+        assert_eq!(env(r#"{"distribution":"internal"}"#), "preview");
+        assert_eq!(
+            env(r#"{"distribution":"internal","developmentClient":true}"#),
+            "development"
+        );
+        assert_eq!(env(r#"{"environment":"staging"}"#), "staging");
+    }
+
+    #[test]
     fn launchbay_toml_is_read_like_eas_json_and_wins_over_it() {
         let dir = std::env::temp_dir().join(format!("lb-settings-{}", std::process::id()));
         fs::create_dir_all(&dir).unwrap();
@@ -2110,7 +2254,13 @@ android = { track = "beta", serviceAccountKeyPath = "play.json" }
                 .contains("base")
         );
         assert!(resolve(&build, "loop1", 0).is_err());
-        assert_eq!(profile_from(&json!({})).unwrap(), Profile::default());
+        assert_eq!(
+            profile_from(&json!({})).unwrap(),
+            Profile {
+                environment: "production".into(),
+                ..Profile::default()
+            }
+        );
     }
 
     #[test]
