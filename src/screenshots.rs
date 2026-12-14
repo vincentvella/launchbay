@@ -270,7 +270,7 @@ fn step(msg: &str) {
     println!("\n==> {msg}");
 }
 
-fn run_ok(cmd: &mut Command, what: &str) -> Result<String> {
+pub(crate) fn run_ok(cmd: &mut Command, what: &str) -> Result<String> {
     let out = cmd
         .output()
         .with_context(|| format!("{what}: could not start"))?;
@@ -285,7 +285,7 @@ fn run_ok(cmd: &mut Command, what: &str) -> Result<String> {
 
 // ---- iOS simulator ----
 
-fn simctl(args: &[&str]) -> Command {
+pub(crate) fn simctl(args: &[&str]) -> Command {
     let mut c = Command::new("xcrun");
     c.arg("simctl").args(args);
     c
@@ -403,7 +403,7 @@ fn ios_capture(
 
 // ---- Android emulator ----
 
-fn sdk_tool(rel: &str, name: &str) -> Option<String> {
+pub(crate) fn sdk_tool(rel: &str, name: &str) -> Option<String> {
     ["ANDROID_HOME", "ANDROID_SDK_ROOT"]
         .iter()
         .filter_map(|v| std::env::var(v).ok())
@@ -413,20 +413,20 @@ fn sdk_tool(rel: &str, name: &str) -> Option<String> {
         .or_else(|| which(name))
 }
 
-struct Emulator {
+pub(crate) struct Emulator {
     adb: String,
-    serial: String,
+    pub(crate) serial: String,
     started: Option<Child>,
 }
 
 impl Emulator {
-    fn adb(&self, args: &[&str]) -> Command {
+    pub(crate) fn adb(&self, args: &[&str]) -> Command {
         let mut c = Command::new(&self.adb);
         c.args(["-s", &self.serial]).args(args);
         c
     }
 
-    fn shell(&self, cmd: &str) -> Result<String> {
+    pub(crate) fn shell(&self, cmd: &str) -> Result<String> {
         run_ok(&mut self.adb(&["shell", cmd]), &format!("adb shell {cmd}"))
     }
 
@@ -450,7 +450,7 @@ impl Drop for Emulator {
 
 /// An emulator running this AVD: one already running, else one started headless (and stopped
 /// again when dropped).
-fn emulator(avd: &str) -> Result<Emulator> {
+pub(crate) fn emulator(avd: &str) -> Result<Emulator> {
     let adb = sdk_tool("platform-tools/adb", "adb").context("no adb; set ANDROID_HOME")?;
     let emu = sdk_tool("emulator/emulator", "emulator")
         .context("no Android emulator; set ANDROID_HOME")?;

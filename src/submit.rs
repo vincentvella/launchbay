@@ -15,6 +15,10 @@ pub struct SubmitArgs {
     pub project: PathBuf,
     /// (language, text): on the new Play release, or the build's TestFlight What to Test.
     pub notes: Option<(String, String)>,
+    /// Launch the build on a simulator or emulator first, and upload only if it stays up.
+    pub launch_test: bool,
+    /// The build the artifact came from, which iOS's launch test builds again for the simulator.
+    pub source: Option<crate::launch_test::Source>,
 }
 
 /// Which store an artifact goes to, from its extension.
@@ -35,6 +39,13 @@ pub fn platform_of(path: &Path) -> Result<&'static str> {
 
 pub fn run(a: SubmitArgs) -> Result<()> {
     let profile = crate::build::load_section(&a.project, "submit", &a.profile)?;
+    if a.launch_test {
+        // iOS's test is a whole simulator build: fail on missing credentials before it, not after.
+        if platform_of(&a.path)? == "ios" {
+            asc_credentials(&profile["ios"])?;
+        }
+        crate::launch_test::run(&a.path, &a.project, a.source.as_ref())?;
+    }
     match platform_of(&a.path)? {
         "ios" => {
             ios(&a, &profile["ios"])?;
@@ -1349,6 +1360,8 @@ pub(crate) mod tests {
             profile: "production".into(),
             project: dir.0.clone(),
             notes: Some(("en-US".into(), "Fixes".into())),
+            launch_test: false,
+            source: None,
         };
         let profile = json!({ "serviceAccountKeyPath": "sa.json", "track": "beta", "rollout": 0.1, "changesNotSentForReview": true });
         (dir, args, profile)
@@ -1554,6 +1567,8 @@ pub(crate) mod tests {
             profile: "production".into(),
             project: dir.0.clone(),
             notes: None,
+            launch_test: false,
+            source: None,
         };
         testflight_notes(&a, &p, &base, "en-US", "Try pairing").unwrap();
         let calls = calls.lock().unwrap();

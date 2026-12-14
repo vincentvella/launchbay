@@ -17,6 +17,26 @@ as its release notes, or, for an `.ipa`, on the uploaded build's TestFlight What
 TestFlight step runs after the upload, so if it fails (say, the API key lacks the role) the job
 still succeeds and its log says why. The App Store's What's New is edited in the listings tab.
 
+## Launch test
+
+Before anything is uploaded, the build is installed on a simulator or emulator and launched. If
+its process is gone 15 seconds later, the upload job fails with the crash (Android's crash log, or
+the path of the iOS crash report) and nothing reaches the store. A build can pass every build check
+and still crash at startup: a release missing its server URL, say, which App Review would
+otherwise be the first to find.
+
+- **Android** tests the artifact itself: an `.apk` as is, an `.aab` as the universal APK
+  `bundletool` makes from it (`brew install bundletool`). It uses a running emulator, else starts
+  the first AVD headless. A copy of the app already on the emulator that's signed differently,
+  newer, or doesn't fit is replaced, which clears its data there.
+- **iOS** can't run an App Store `.ipa` in the simulator, so the test builds a simulator copy of
+  the same commit and profile (the build's `--ref`; the working tree as it is now if the build was
+  of the working tree) and launches that on a booted iPhone simulator, else the first available
+  one, booted and shut down again. That's a second build, so an iOS upload takes longer. A bare
+  `.ipa` (`--path`) doesn't say which commit it is: submit the build job, or skip the test.
+
+`--no-launch-test` on `submit`, `build --submit` or `release --submit` uploads without it.
+
 The store comes from the file: `.ipa` goes to App Store Connect, `.aab`/`.apk` to Google Play.
 Uploads run on their own lanes (`ios-submit`, `android-submit`), so they don't hold up builds.
 Settings come from eas.json's `submit` profiles (same field names as EAS, `extends` honoured),

@@ -1,6 +1,7 @@
 mod build;
 mod daemon;
 mod db;
+mod launch_test;
 mod listing;
 mod procs;
 mod prune;
@@ -215,6 +216,9 @@ enum Cmd {
         /// The language of --notes
         #[arg(long, default_value = "en-US")]
         notes_language: String,
+        /// Upload without first launching the build on a simulator or emulator
+        #[arg(long, requires = "submit")]
+        no_launch_test: bool,
         /// When to start; same forms as `add --at`
         #[arg(long)]
         at: Option<String>,
@@ -247,6 +251,9 @@ enum Cmd {
         /// The language of --notes
         #[arg(long, default_value = "en-US")]
         notes_language: String,
+        /// Upload without first launching the build on a simulator or emulator
+        #[arg(long, requires = "submit")]
+        no_launch_test: bool,
         /// When to start; same forms as `add --at`
         #[arg(long)]
         at: Option<String>,
@@ -274,6 +281,9 @@ enum Cmd {
         /// The language of --notes
         #[arg(long, default_value = "en-US")]
         notes_language: String,
+        /// Upload without first launching the build on a simulator or emulator
+        #[arg(long)]
+        no_launch_test: bool,
         /// When to start; same forms as `add --at`
         #[arg(long)]
         at: Option<String>,
@@ -330,6 +340,8 @@ enum Cmd {
         notes: Option<String>,
         #[arg(long, default_value = "en-US")]
         notes_language: String,
+        #[arg(long)]
+        no_launch_test: bool,
     },
     /// Runs a job's command and records how it ended; the daemon starts every job through this
     #[command(hide = true)]
@@ -352,6 +364,13 @@ enum Cmd {
         notes: Option<String>,
         #[arg(long, default_value = "en-US")]
         notes_language: String,
+        #[arg(long)]
+        no_launch_test: bool,
+        /// The build's profile and ref, for the iOS launch test's simulator copy
+        #[arg(long)]
+        build_profile: Option<String>,
+        #[arg(long)]
+        build_ref: Option<String>,
     },
     /// List recent jobs
     Ls {
@@ -508,6 +527,7 @@ fn main() -> Result<()> {
             submit,
             notes,
             notes_language,
+            no_launch_test,
             at,
             git_ref,
         } => {
@@ -516,6 +536,7 @@ fn main() -> Result<()> {
                 "platform": platform, "profile": profile, "project": project,
                 "simulator": simulator, "apk": apk, "submit": submit, "at": at,
                 "notes": notes, "notes_language": notes_language, "git_ref": git_ref,
+                "no_launch_test": no_launch_test,
             });
             let jobs: Vec<Job> = serde_json::from_str(&api(port, "POST", "/builds", Some(body))?)?;
             for j in jobs {
@@ -531,6 +552,7 @@ fn main() -> Result<()> {
             submit,
             notes,
             notes_language,
+            no_launch_test,
             at,
             git_ref,
         } => {
@@ -539,6 +561,7 @@ fn main() -> Result<()> {
                 "platform": platform, "profile": profile, "project": project,
                 "apk": apk, "submit": submit, "at": at, "release": true,
                 "notes": notes, "notes_language": notes_language, "git_ref": git_ref,
+                "no_launch_test": no_launch_test,
             });
             let jobs: Vec<Job> = serde_json::from_str(&api(port, "POST", "/builds", Some(body))?)?;
             for j in jobs {
@@ -557,6 +580,7 @@ fn main() -> Result<()> {
             submit,
             notes,
             notes_language,
+            no_launch_test,
         } => {
             let artifact = build::run(build::BuildArgs {
                 platform,
@@ -564,7 +588,7 @@ fn main() -> Result<()> {
                 project: project.clone(),
                 simulator,
                 apk,
-                git_ref,
+                git_ref: git_ref.clone(),
                 release,
             })?;
             let Some(artifact) = artifact else {
@@ -575,6 +599,7 @@ fn main() -> Result<()> {
                 let body = serde_json::json!({
                     "path": artifact, "profile": profile, "project": project,
                     "notes": notes, "notes_language": notes_language,
+                    "no_launch_test": no_launch_test, "build_profile": profile, "build_ref": git_ref,
                 });
                 let job: Job = serde_json::from_str(&api_through_restart(port, "/submits", body)?)?;
                 println!("\n==> queued submit job {}", job.id);
@@ -588,6 +613,7 @@ fn main() -> Result<()> {
             project,
             notes,
             notes_language,
+            no_launch_test,
             at,
         } => {
             // A build job knows its project; a bare file is relative to where you are.
@@ -599,7 +625,7 @@ fn main() -> Result<()> {
             let path = path.map(fs::canonicalize).transpose()?;
             let body = serde_json::json!({
                 "job": job, "path": path, "profile": profile, "project": project, "at": at,
-                "notes": notes, "notes_language": notes_language,
+                "notes": notes, "notes_language": notes_language, "no_launch_test": no_launch_test,
             });
             let j: Job = serde_json::from_str(&api(port, "POST", "/submits", Some(body))?)?;
             println!("queued submit job {} ({})", j.id, display_cmd(&j.cmd));
@@ -636,11 +662,19 @@ fn main() -> Result<()> {
             project,
             notes,
             notes_language,
+            no_launch_test,
+            build_profile,
+            build_ref,
         } => submit::run(submit::SubmitArgs {
             path,
             profile,
             project,
             notes: notes.map(|text| (notes_language, text)),
+            launch_test: !no_launch_test,
+            source: build_profile.map(|profile| launch_test::Source {
+                profile,
+                git_ref: build_ref,
+            }),
         }),
         Cmd::Ls { limit, json } => {
             let text = api(port, "GET", &format!("/jobs?limit={limit}"), None)?;
