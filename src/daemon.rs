@@ -273,6 +273,7 @@ async fn tag_loop(d: S) {
                         at: None,
                         git_ref: Some(tag.to_string()),
                         release: w.release,
+                        no_launch_test: false,
                     },
                 )
                 .map(|_| ())
@@ -534,6 +535,9 @@ struct NewBuild {
     /// Build only if the native layer changed, else publish an OTA update.
     #[serde(default)]
     release: bool,
+    /// Upload without launching the build first.
+    #[serde(default)]
+    no_launch_test: bool,
 }
 
 /// Queues one build job per platform, each on its platform's lane. Profiles are checked here so
@@ -599,6 +603,9 @@ fn queue_builds(d: &S, b: NewBuild) -> ApiResult<Vec<Job>> {
         if b.submit {
             cmd.push("--submit".into());
             cmd.extend(notes.iter().cloned());
+            if b.no_launch_test {
+                cmd.push("--no-launch-test".into());
+            }
         }
         if let Some(r) = &b.git_ref {
             cmd.extend(["--git-ref".into(), r.clone()]);
@@ -624,6 +631,13 @@ struct NewSubmit {
     /// Release notes for the upload, in `notes_language` (en-US by default).
     notes: Option<String>,
     notes_language: Option<String>,
+    /// Upload without launching the build first.
+    #[serde(default)]
+    no_launch_test: bool,
+    /// The build's profile and ref when `path` is its artifact (a build job's own --submit), for
+    /// iOS's launch test; a `job` supplies them itself.
+    build_profile: Option<String>,
+    build_ref: Option<String>,
 }
 
 /// `--notes <text> --notes-language <lang>` for an upload, or nothing when there are no notes.
@@ -645,12 +659,17 @@ fn notes_args(notes: Option<String>, lang: Option<String>) -> ApiResult<Vec<Stri
 
 /// Queues a store upload on the artifact's platform's submit lane.
 async fn submits(State(d): State<S>, Json(s): Json<NewSubmit>) -> ApiResult<Json<Job>> {
+    let (mut build_profile, mut build_ref) = (s.build_profile, s.build_ref);
     let (path, job_project) = match (s.job, s.path) {
         (Some(id), _) => {
             let j = find(&d, id)?;
             let artifact = j.artifact.filter(|_| j.status == "succeeded");
             let artifact = artifact
                 .ok_or_else(|| bad(format!("job {id} has no artifact (status {})", j.status)))?;
+            if j.cmd.get(1).map(String::as_str) == Some("run-build") {
+                build_profile = flag(&j.cmd, "--profile");
+                build_ref = flag(&j.cmd, "--git-ref");
+            }
             (PathBuf::from(artifact), Some(j.cwd))
         }
         (None, Some(p)) => (PathBuf::from(p), None),
@@ -679,6 +698,14 @@ async fn submits(State(d): State<S>, Json(s): Json<NewSubmit>) -> ApiResult<Json
         project.clone(),
     ];
     cmd.extend(notes_args(s.notes, s.notes_language)?);
+    if s.no_launch_test {
+        cmd.push("--no-launch-test".into());
+    } else if let Some(p) = build_profile {
+        cmd.extend(["--build-profile".into(), p]);
+        if let Some(r) = build_ref {
+            cmd.extend(["--build-ref".into(), r]);
+        }
+    }
     Ok(Json(insert_job(
         &d,
         &format!("{platform}-submit"),
@@ -686,6 +713,14 @@ async fn submits(State(d): State<S>, Json(s): Json<NewSubmit>) -> ApiResult<Json
         &project,
         at,
     )?))
+}
+
+/// The value after `name` in a job's command.
+fn flag(cmd: &[String], name: &str) -> Option<String> {
+    cmd.iter()
+        .position(|a| a == name)
+        .and_then(|i| cmd.get(i + 1))
+        .cloned()
 }
 
 #[derive(Deserialize)]

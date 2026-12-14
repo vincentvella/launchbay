@@ -31,6 +31,7 @@ Times for `--at`: `+10m`, `+2h`, `21:30`, `"2026-11-20 21:30"` or RFC 3339.
 | `--apk` | Android: an `.apk` instead of an `.aab`. |
 | `--submit` | Queue a store upload of each build when it succeeds. |
 | `--notes TEXT`, `--notes-language L` | Release notes for those uploads (default `en-US`). |
+| `--no-launch-test` | Upload without the [launch test](/docs/submit#launch-test). |
 | `--at T` | When to start. |
 | `--ref REF` | Build this tag, branch or commit from git instead of the working tree. |
 
@@ -53,7 +54,7 @@ See [Builds](/docs/builds#release-tags).
 ## Submit
 
 `launchbay submit --job ID` or `--path FILE` uploads to App Store Connect (`.ipa`) or Google Play
-(`.aab`, `.apk`). Options: `--profile`, `--project`, `--notes`, `--notes-language`, `--at`. See
+(`.aab`, `.apk`). Options: `--profile`, `--project`, `--notes`, `--notes-language`, `--no-launch-test`, `--at`. See
 [Submit](/docs/submit).
 
 ## Promote
