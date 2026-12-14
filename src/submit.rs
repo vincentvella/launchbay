@@ -101,9 +101,75 @@ fn ios(a: &SubmitArgs, p: &Value) -> Result<()> {
         "\n==> Uploading {} to App Store Connect (waits for Apple's processing)",
         a.path.display()
     );
-    upload_with_retries(&[30, 120, 300], || run_logged(&mut cmd))?;
+    let out = upload_with_retries(&[30, 120, 300], || run_logged(&mut cmd))?;
     println!("\n==> Uploaded; the build is processed and on TestFlight");
+    let warnings = altool_warnings(&out);
+    if !warnings.is_empty() {
+        println!("\n==> Apple's warnings about this build");
+        for w in warnings {
+            println!("- {w}");
+        }
+    }
+    // Uploading works with a Developer key; attaching it to a version and App Review don't.
+    if let Ok(Some(false)) =
+        Asc::connect(&a.project, p, ASC_API).and_then(|asc| asc_can_manage(&asc))
+    {
+        println!("\nnote: {CANT_MANAGE}");
+    }
     Ok(())
+}
+
+/// What a key without App Manager can't do, and where to do it instead.
+pub(crate) const CANT_MANAGE: &str = "this App Store Connect API key can't change App Store versions, so \
+    `launchbay promote --platform ios` (attach the build, submit to App Review) will fail; do that \
+    in App Store Connect, or give the key the App Manager or Admin role (Users and Access > \
+    Integrations)";
+
+/// The warnings in altool's output (an upload can succeed with them: an SDK deadline, say),
+/// one line each, without the duplicates altool prints.
+fn altool_warnings(out: &str) -> Vec<String> {
+    let mut found: Vec<String> = Vec::new();
+    let mut in_block = false;
+    for line in out.lines() {
+        let line = line.trim();
+        if line == "= PROCESSING-WARNINGS:" {
+            in_block = true;
+            continue;
+        }
+        match line.strip_prefix("= ") {
+            Some(w) if in_block => {
+                if !found.iter().any(|f| f == w) {
+                    found.push(w.to_string());
+                }
+            }
+            _ => in_block = false,
+        }
+    }
+    found
+}
+
+/// Whether the key may change App Store versions (attach builds, submit to App Review), tried
+/// with an empty update of one, which changes nothing: a Developer key gets 403, a key with the
+/// role 200 (or 409 when the version can't be edited). None when the app has no version yet.
+pub(crate) fn asc_can_manage(asc: &Asc) -> Result<Option<bool>> {
+    let versions = asc.get(
+        &format!("/v1/apps/{}/appStoreVersions?limit=1", asc.app),
+        "listing App Store versions",
+    )?;
+    let Some(id) = versions["data"][0]["id"].as_str() else {
+        return Ok(None);
+    };
+    let body = json!({ "data": { "type": "appStoreVersions", "id": id } });
+    match asc.patch(
+        &format!("/v1/appStoreVersions/{id}"),
+        body,
+        "checking the key's role",
+    ) {
+        Ok(_) => Ok(Some(true)),
+        Err(e) if e.to_string().contains("HTTP 403") => Ok(Some(false)),
+        Err(e) if e.to_string().contains("HTTP 409") => Ok(Some(true)),
+        Err(e) => Err(e),
+    }
 }
 
 /// altool output that means Apple or the network hiccuped, not that the build is wrong.
@@ -133,16 +199,16 @@ fn altool_transient(out: &str) -> bool {
 fn upload_with_retries(
     delays: &[u64],
     mut run: impl FnMut() -> Result<(bool, String)>,
-) -> Result<()> {
+) -> Result<String> {
     for attempt in 0.. {
         let (ok, out) = run()?;
         if ok {
-            return Ok(());
+            return Ok(out);
         }
         // An attempt that failed while waiting on Apple may still have delivered the build.
         if attempt > 0 && out.contains("ITMS-90189") {
             println!("\n==> An earlier attempt delivered this build");
-            return Ok(());
+            return Ok(out);
         }
         match delays.get(attempt) {
             Some(&secs) if altool_transient(&out) => {
@@ -790,7 +856,9 @@ pub struct PromoteArgs {
     #[arg(long)]
     pub to: String,
     /// android: take the newest release on this track
-    #[arg(long, default_value = "internal", conflicts_with = "version_code")]
+    /// android: the track to promote from: its newest release, or with --version-code that
+    /// release (keeping its name and notes)
+    #[arg(long, default_value = "internal")]
     #[serde(default = "internal")]
     pub from: String,
     /// The version code (android) or build number (ios) instead of the newest
@@ -849,9 +917,9 @@ impl PromoteArgs {
             "--to".into(),
             self.to.clone(),
         ];
-        match self.version_code {
-            Some(n) => v.extend(["--version-code".into(), n.to_string()]),
-            None => v.extend(["--from".into(), self.from.clone()]),
+        v.extend(["--from".into(), self.from.clone()]);
+        if let Some(n) = self.version_code {
+            v.extend(["--version-code".into(), n.to_string()]);
         }
         if let Some(f) = self.rollout {
             v.extend(["--rollout".into(), f.to_string()]);
@@ -890,26 +958,8 @@ fn play_promote(a: &PromoteArgs, project: &Path, p: &Value, api: &str) -> Result
     let play = Play::connect(project, p, api)?;
     let id = play.create_edit()?;
     let result = (|| -> Result<()> {
-        let mut release = match a.version_code {
-            Some(n) => json!({ "versionCodes": [n.to_string()] }),
-            None => {
-                let t = play.get(&id, &format!("tracks/{}", a.from))?;
-                let newest = t["releases"]
-                    .as_array()
-                    .into_iter()
-                    .flatten()
-                    .max_by_key(|r| max_code(r))
-                    .with_context(|| format!("track {:?} has no release to promote", a.from))?;
-                // Keep the name and release notes testers saw.
-                let mut r = json!({ "versionCodes": newest["versionCodes"] });
-                for k in ["name", "releaseNotes"] {
-                    if !newest[k].is_null() {
-                        r[k] = newest[k].clone();
-                    }
-                }
-                r
-            }
-        };
+        let t = play.get(&id, &format!("tracks/{}", a.from))?;
+        let mut release = pick_release(&t, &a.from, a.version_code)?;
         let staged = a.rollout.is_some_and(|f| f < 1.0);
         let status = a
             .status
@@ -937,6 +987,41 @@ fn play_promote(a: &PromoteArgs, project: &Path, p: &Value, api: &str) -> Result
     result?;
     println!("\n==> Released to {}", a.to);
     Ok(())
+}
+
+/// The release to promote from a track: the newest, or the one holding `code`, keeping the name
+/// and release notes testers saw. A `code` that isn't on the track still promotes, bare.
+fn pick_release(track: &Value, from: &str, code: Option<u64>) -> Result<Value> {
+    let releases: Vec<&Value> = track["releases"].as_array().into_iter().flatten().collect();
+    let found = match code {
+        Some(n) => releases.into_iter().find(|r| {
+            r["versionCodes"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .any(|c| c.as_str() == Some(&n.to_string()))
+        }),
+        None => Some(
+            releases
+                .into_iter()
+                .max_by_key(|r| max_code(r))
+                .with_context(|| format!("track {from:?} has no release to promote"))?,
+        ),
+    };
+    let Some(r) = found else {
+        let n = code.unwrap_or_default();
+        println!(
+            "note: version code {n} isn't on track {from:?}; promoting it without a name or notes"
+        );
+        return Ok(json!({ "versionCodes": [n.to_string()] }));
+    };
+    let mut out = json!({ "versionCodes": r["versionCodes"] });
+    for k in ["name", "releaseNotes"] {
+        if !r[k].is_null() {
+            out[k] = r[k].clone();
+        }
+    }
+    Ok(out)
 }
 
 pub(crate) fn max_code(release: &Value) -> u64 {
@@ -1474,6 +1559,43 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn a_version_code_is_taken_from_its_track_with_its_notes() {
+        let track = json!({ "releases": [
+            { "versionCodes": ["19"], "name": "1.2.1", "releaseNotes": [{ "language": "en-US", "text": "old" }] },
+            { "versionCodes": ["20"], "name": "1.2.2", "releaseNotes": [{ "language": "en-US", "text": "new" }] },
+        ]});
+        assert_eq!(
+            pick_release(&track, "internal", None).unwrap()["name"],
+            "1.2.2"
+        );
+        let r = pick_release(&track, "internal", Some(19)).unwrap();
+        assert_eq!(
+            (r["name"].as_str(), r["versionCodes"][0].as_str()),
+            (Some("1.2.1"), Some("19"))
+        );
+        assert_eq!(r["releaseNotes"][0]["text"], "old");
+        let bare = pick_release(&track, "internal", Some(7)).unwrap();
+        assert_eq!(bare, json!({ "versionCodes": ["7"] }));
+        assert!(pick_release(&json!({}), "alpha", None).is_err());
+    }
+
+    #[test]
+    fn apple_warnings_are_pulled_out_of_altool_output_once_each() {
+        let out = "UPLOAD SUCCEEDED with no errors, 1 warning\n\
+                   = PROCESSING-WARNINGS:\n\
+                   = SDK version issue. Starting April 2027 ... (90725)\n\
+                      server_warning : \n\
+                   = PROCESSING-WARNINGS:\n\
+                   = SDK version issue. Starting April 2027 ... (90725)\n\
+                   No errors, 1 warnings, uploading archive\n";
+        assert_eq!(
+            altool_warnings(out),
+            ["SDK version issue. Starting April 2027 ... (90725)"]
+        );
+        assert!(altool_warnings("UPLOAD SUCCEEDED with no errors").is_empty());
+    }
+
+    #[test]
     fn promote_args_round_trip() {
         use clap::Parser;
         #[derive(Parser)]
@@ -1486,6 +1608,11 @@ pub(crate) mod tests {
         let argv = std::iter::once("p".to_string()).chain(a.to_args());
         let b = P::parse_from(argv).a;
         assert_eq!(b.to_args(), a.to_args());
+        // --from and --version-code together: that release, from that track.
+        a.from = "beta".into();
+        a.version_code = Some(20);
+        let b = P::parse_from(std::iter::once("p".to_string()).chain(a.to_args())).a;
+        assert_eq!((b.from.as_str(), b.version_code), ("beta", Some(20)));
         assert!(
             P::try_parse_from([
                 "p",

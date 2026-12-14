@@ -37,6 +37,11 @@ otherwise be the first to find.
 
 `--no-launch-test` on `submit`, `build --submit` or `release --submit` uploads without it.
 
+## Apple's warnings
+
+An upload can succeed with warnings from Apple (an SDK deadline, say). altool prints them deep in
+its output; the job log ends with them under **Apple's warnings about this build**, one line each.
+
 The store comes from the file: `.ipa` goes to App Store Connect, `.aab`/`.apk` to Google Play.
 Uploads run on their own lanes (`ios-submit`, `android-submit`), so they don't hold up builds.
 Settings come from eas.json's `submit` profiles (same field names as EAS, `extends` honoured),

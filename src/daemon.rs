@@ -743,8 +743,22 @@ async fn promotes(State(d): State<S>, Json(p): Json<NewPromote>) -> ApiResult<Js
     let project = canonical(&project)?;
     a.project = Some(PathBuf::from(&project));
     a.check().map_err(|e| bad(format!("{e:#}")))?;
-    crate::build::load_section(FsPath::new(&project), "submit", &a.profile)
+    let profile = crate::build::load_section(FsPath::new(&project), "submit", &a.profile)
         .map_err(|e| bad(format!("{e:#}")))?;
+    if a.platform == "ios" {
+        // A key without App Manager fails at the first change; say so now. A probe that can't
+        // run (no credentials, offline) leaves it to the job, which explains.
+        let dir = PathBuf::from(&project);
+        let can = tokio::task::spawn_blocking(move || {
+            crate::submit::Asc::connect(&dir, &profile["ios"], crate::submit::ASC_API)
+                .and_then(|asc| crate::submit::asc_can_manage(&asc))
+        })
+        .await
+        .map_err(ise)?;
+        if let Ok(Some(false)) = can {
+            return Err(bad(crate::submit::CANT_MANAGE));
+        }
+    }
     let at = parse_at(p.at.as_deref())?;
     let mut cmd = vec![exe()?, "run-promote".into()];
     cmd.extend(a.to_args());

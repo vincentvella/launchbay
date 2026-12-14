@@ -8,13 +8,15 @@ launchbay promote --platform android --to production                  # newest i
 launchbay promote --platform android --to production --rollout 0.1    # staged rollout to 10%
 launchbay promote --platform android --to production --rollout 0.5 --from production --at 09:00
 launchbay promote --platform android --to beta --version-code 42
+launchbay promote --platform android --to production --from internal --version-code 41   # an older one, with its notes
 launchbay promote --platform ios --to app-store                       # newest processed build to App Review
 launchbay promote --platform ios --to app-store --build-number 7
 ```
 
 Moves a release that's already on Play to another track, in one edit, as a job on the
 `android-submit` lane. It takes the newest release on `--from` (default `internal`), keeping its
-name and release notes, or `--version-code`. `--rollout` below 1 makes a staged rollout; raising
+name and release notes, or with `--version-code` the release holding that code on `--from` (with
+its name and notes too; a code that isn't on the track is promoted without them). `--rollout` below 1 makes a staged rollout; raising
 it later (with `--from production`), up to 1, widens or completes it. While the app has never
 been published, Play only accepts `--status draft` on production. Credentials and
 `changesNotSentForReview` come from the submit profile, as for uploads.
@@ -26,3 +28,8 @@ one if there is none, then submits. Store metadata (screenshots, description, wh
 compliance) has to be filled in App Store Connect first; if anything is missing, the job fails with
 Apple's message. The version is released the way it's set in App Store Connect (automatically by
 default).
+
+That needs an API key with the **App Manager** or **Admin** role: a Developer key can upload and
+read, but not change App Store versions. Launchbay checks when you queue an iOS promote (an empty
+update of one of the app's versions, which changes nothing) and refuses it at once with a key that
+can't, instead of failing in the job. An `.ipa` upload with such a key ends with the same note.
