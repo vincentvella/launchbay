@@ -61,6 +61,33 @@ fn plist(args: &[String], env: &[(String, String)], log: &str) -> String {
     )
 }
 
+/// The environment the installed agent runs with, from its plist; empty when there's none.
+pub fn installed_env() -> std::collections::BTreeMap<String, String> {
+    let Ok(path) = plist_path() else {
+        return Default::default();
+    };
+    let out = Command::new("plutil")
+        .args(["-extract", "EnvironmentVariables", "json", "-o", "-"])
+        .arg(&path)
+        .output();
+    out.ok()
+        .filter(|o| o.status.success())
+        .and_then(|o| serde_json::from_slice(&o.stdout).ok())
+        .unwrap_or_default()
+}
+
+/// Restarts the installed agent, so it rereads its settings. False when it isn't installed.
+pub fn restart() -> Result<bool> {
+    if !plist_path()?.is_file() {
+        return Ok(false);
+    }
+    let ok = Command::new("launchctl")
+        .args(["kickstart", "-k", &format!("{}/{LABEL}", domain()?)])
+        .status()?
+        .success();
+    Ok(ok)
+}
+
 fn plist_path() -> Result<PathBuf> {
     let home = std::env::var("HOME").context("HOME is not set")?;
     Ok(PathBuf::from(home).join(format!("Library/LaunchAgents/{LABEL}.plist")))

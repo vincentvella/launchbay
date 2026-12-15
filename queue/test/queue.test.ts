@@ -80,6 +80,23 @@ describe('devices', () => {
     expect((await call('/v1/runners', { token: done.token })).status).toBe(200);
   });
 
+  it('lists Macs waiting to join, with their codes, to joined Macs only', async () => {
+    const { laptop } = await setUp();
+    const j = await json<{ code: string; poll: string }>(await call('/v1/join', { json: { name: 'mini', kind: 'runner' } }));
+    expect((await call('/v1/joins')).status).toBe(401);
+    expect(await json(await call('/v1/joins', { token: laptop }))).toMatchObject([{ name: 'mini', kind: 'runner', code: j.code }]);
+    await call('/v1/approve', { token: laptop, json: { code: j.code } });
+    expect(await json(await call('/v1/joins', { token: laptop }))).toEqual([]);
+  });
+
+  it('keeps the apps Macs build, once each', async () => {
+    const { laptop } = await setUp();
+    await call('/v1/apps', { method: 'PUT', token: laptop, json: { keys: ['github.com/a/b', 'github.com/a/c'] } });
+    const res = await call('/v1/apps', { method: 'PUT', token: laptop, json: { keys: ['github.com/a/b'] } });
+    expect(await json(res)).toEqual(['github.com/a/b', 'github.com/a/c']);
+    expect((await call('/v1/apps')).status).toBe(401);
+  });
+
   it('refuses taken names, and a revoked token', async () => {
     const { laptop, join } = await setUp();
     expect((await call('/v1/join', { json: { name: 'laptop', kind: 'runner' } })).status).toBe(409);

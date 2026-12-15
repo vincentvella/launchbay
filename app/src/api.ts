@@ -155,6 +155,23 @@ export function iconUrl(token: string, project: string): string {
   return `${base()}/icon?project=${encodeURIComponent(project)}&token=${token}`;
 }
 
+/** A Mac asking to join this Mac's shared queue, with the code it shows (src/runner.rs). */
+export interface PendingJoin {
+  code: string;
+  expires: number;
+  kind: 'client' | 'runner';
+  name: string;
+}
+
+/** Empty when this Mac isn't on a queue. */
+export function listJoins(token: string): Promise<PendingJoin[]> {
+  return request(token, 'GET', '/queue/joins');
+}
+
+export function approveJoin(token: string, code: string): Promise<{ kind: string; name: string }> {
+  return request(token, 'POST', '/queue/approve', { code });
+}
+
 export function cancelJob(token: string, id: number): Promise<Job> {
   return request(token, 'POST', `/jobs/${id}/cancel`);
 }

@@ -113,6 +113,9 @@ The daemon reads these, and they win over the file. `launchbay service install` 
 | `LAUNCHBAY_ANDROID_KEYSTORE`, `LAUNCHBAY_ANDROID_KEYSTORE_PASSWORD`, `LAUNCHBAY_ANDROID_KEY_ALIAS`, `LAUNCHBAY_ANDROID_KEY_PASSWORD` | Upload key for apps without a `credentials.json`. `LAUNCHBAY_ANDROID_KEY_PASSWORD` defaults to the keystore password. |
 | `LAUNCHBAY_QUEUE_SETUP_TOKEN` | The shared queue's setup token, for `launchbay runner join` on the first Mac. |
 | `LAUNCHBAY_HOME` | Where state lives, default `~/.launchbay`. |
+
+Settings in `~/.launchbay/env` (`NAME=value` lines, written by `launchbay app import`) apply
+when the environment doesn't set them.
 | `LAUNCHBAY_PORT` | Daemon port on 127.0.0.1, default 7717. |
 
 ## Secrets

@@ -67,9 +67,14 @@ fn account(key: &str, name: &str) -> String {
 
 /// The value from stdin: typed without echo at a terminal, else read whole (a pipe or a file).
 pub fn read_value() -> Result<String> {
+    read_hidden("value")
+}
+
+/// Like `read_value`, prompting for `what`.
+pub fn read_hidden(what: &str) -> Result<String> {
     let mut value = String::new();
     if std::io::stdin().is_terminal() {
-        eprint!("value (not shown): ");
+        eprint!("{what} (not shown): ");
         let tty = || fs::File::open("/dev/tty");
         let _ = Command::new("stty").arg("-echo").stdin(tty()?).status();
         let read = std::io::stdin().read_line(&mut value);
