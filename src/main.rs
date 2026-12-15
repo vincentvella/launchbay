@@ -1327,7 +1327,7 @@ fn transfer_cmd(action: TransferAction) -> Result<()> {
                     .join(format!("{name}.launchbay")),
             };
             let pass = transfer::passphrase()?;
-            fs::write(&out, transfer::seal(&bundle, &pass)?)?;
+            transfer::save_sealed(&out, &transfer::seal(&bundle, &pass)?)?;
             println!("wrote {}", out.display());
             println!(
                 "  {} files, {} secrets{}",

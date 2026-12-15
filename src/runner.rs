@@ -229,32 +229,49 @@ pub fn join(home: &Path, url: &str, name: &str, kind: &str, setup: Option<&str>)
                 .to_string()
         }
         None => {
-            let q = Queue::new(url, None);
-            let v = q.json("POST", "/join", Some(json!({ "name": name, "kind": kind })))?;
-            let code = v["code"]
-                .as_str()
-                .context("no code in the queue's answer")?;
-            let poll = v["poll"]
-                .as_str()
-                .context("no poll id in the queue's answer")?;
+            let (code, poll) = request_join(url, name, kind)?;
             eprintln!(
                 "Approve this Mac on one that's already on the queue: Launchbay there shows a\n\
                  notification and an Approve button. Check it shows {code}. Or run there:\n\n    \
                  launchbay runner approve {code}\n\nWaiting (10 minutes)…"
             );
-            let started = Instant::now();
-            loop {
-                std::thread::sleep(Duration::from_secs(2));
-                let v = q.json("GET", &format!("/join/{poll}"), None)?;
-                if let Some(t) = v["token"].as_str() {
-                    break t.to_string();
-                }
-                if started.elapsed() > Duration::from_secs(600) {
-                    bail!("nobody approved {code} in 10 minutes; run join again");
-                }
-            }
+            await_approval(url, &code, &poll)?
         }
     };
+    joined(home, url, name, kind, token)
+}
+
+/// Asks the queue to let this Mac in: (the code to approve it by, the id to poll with).
+pub fn request_join(url: &str, name: &str, kind: &str) -> Result<(String, String)> {
+    let q = Queue::new(url, None);
+    let v = q.json("POST", "/join", Some(json!({ "name": name, "kind": kind })))?;
+    let code = v["code"]
+        .as_str()
+        .context("no code in the queue's answer")?;
+    let poll = v["poll"]
+        .as_str()
+        .context("no poll id in the queue's answer")?;
+    Ok((code.to_string(), poll.to_string()))
+}
+
+/// Waits (10 minutes at most) for a Mac on the queue to approve the join; its token.
+pub fn await_approval(url: &str, code: &str, poll: &str) -> Result<String> {
+    let q = Queue::new(url, None);
+    let started = Instant::now();
+    loop {
+        std::thread::sleep(Duration::from_secs(2));
+        let v = q.json("GET", &format!("/join/{poll}"), None)?;
+        if let Some(t) = v["token"].as_str() {
+            return Ok(t.to_string());
+        }
+        if started.elapsed() > Duration::from_secs(600) {
+            bail!("nobody approved {code} in 10 minutes; join again");
+        }
+    }
+}
+
+/// Saves a joined Mac's link to the queue.
+pub fn joined(home: &Path, url: &str, name: &str, kind: &str, token: String) -> Result<Config> {
     let c = Config {
         url: url.trim_end_matches('/').to_string(),
         name: name.to_string(),
@@ -263,6 +280,198 @@ pub fn join(home: &Path, url: &str, name: &str, kind: &str, setup: Option<&str>)
     };
     save_config(home, &c)?;
     Ok(c)
+}
+
+// ---- for the runner app: a Mac set up and watched without the terminal ----
+
+/// A join the runner app started: `{status: "waiting", code, name, url}`, or `{status: "failed",
+/// error}`; None once joined, or before any.
+static JOINING: std::sync::Mutex<Option<Value>> = std::sync::Mutex::new(None);
+
+/// Starts joining from the app: returns the code at once, and waits for approval on a thread.
+pub fn start_join(
+    home: &Path,
+    url: &str,
+    name: &str,
+    on_joined: impl FnOnce() + Send + 'static,
+) -> Result<String> {
+    if let Some(c) = config(home) {
+        bail!("this Mac is already on {} as {}", c.url, c.name);
+    }
+    if !name_ok(name) {
+        bail!("a Mac's name is lowercase letters, digits and -, up to 40");
+    }
+    let url = url.trim().trim_end_matches('/').to_string();
+    let (code, poll) = request_join(&url, name, "runner")?;
+    *JOINING.lock().unwrap() =
+        Some(json!({ "status": "waiting", "code": code, "name": name, "url": url }));
+    let (home, name, code2) = (home.to_path_buf(), name.to_string(), code.clone());
+    std::thread::spawn(move || {
+        let done = await_approval(&url, &code2, &poll)
+            .and_then(|t| joined(&home, &url, &name, "runner", t));
+        *JOINING.lock().unwrap() = match done {
+            Ok(_) => {
+                on_joined();
+                None
+            }
+            Err(e) => Some(json!({ "status": "failed", "error": format!("{e:#}") })),
+        };
+    });
+    Ok(code)
+}
+
+fn name_ok(name: &str) -> bool {
+    let mut c = name.chars();
+    c.next()
+        .is_some_and(|f| f.is_ascii_lowercase() || f.is_ascii_digit())
+        && name.len() <= 40
+        && name
+            .chars()
+            .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '-')
+}
+
+pub fn joining() -> Option<Value> {
+    JOINING.lock().unwrap().clone()
+}
+
+fn paused_path(home: &Path) -> PathBuf {
+    home.join("runner-paused")
+}
+
+/// "Take builds" off: the Mac stays on the queue but claims nothing.
+pub fn paused(home: &Path) -> bool {
+    paused_path(home).exists()
+}
+
+pub fn set_paused(home: &Path, paused: bool) -> Result<()> {
+    if paused {
+        fs::write(paused_path(home), "")?;
+    } else if paused_path(home).exists() {
+        fs::remove_file(paused_path(home))?;
+    }
+    Ok(())
+}
+
+/// What the runner app's checklist shows: each app this Mac builds and what it still needs per
+/// platform, the queue's apps it has no checkout of (adding any it finds), the toolchain, and
+/// upload rights.
+pub fn readiness(home: &Path) -> Result<Value> {
+    let mut missing = Vec::new();
+    if let Ok((_, q)) = Queue::open(home) {
+        let mut keys: Vec<String> =
+            serde_json::from_value::<Vec<String>>(q.json("GET", "/apps", None)?)?
+                .iter()
+                .map(|k| normalize_key(k))
+                .collect();
+        keys.sort();
+        keys.dedup();
+        let mine = apps(home);
+        let wanted: Vec<String> = keys.into_iter().filter(|k| !mine.contains_key(k)).collect();
+        let found = find_checkouts(&search_dirs(), &wanted);
+        for key in wanted {
+            match found.get(&key) {
+                Some(p) => {
+                    add_app(home, p)?;
+                }
+                None => missing.push(json!({ "key": key, "clone": clone_hint(&key) })),
+            }
+        }
+    }
+    let apps: Vec<Value> = apps(home)
+        .into_iter()
+        .map(|(key, path)| {
+            json!({
+                "key": key,
+                "path": path,
+                "ios": check(home, &path, "ios"),
+                "android": check(home, &path, "android"),
+            })
+        })
+        .collect();
+    let (caps, _) = capabilities(home, Default::default());
+    let ok = |cmd: &mut Command| cmd.output().is_ok_and(|o| o.status.success());
+    let avds = crate::screenshots::sdk_tool("emulator/emulator", "emulator")
+        .and_then(|e| Command::new(e).arg("-list-avds").output().ok())
+        .is_some_and(|o| !String::from_utf8_lossy(&o.stdout).trim().is_empty());
+    let sims = Command::new("xcrun")
+        .args(["simctl", "list", "devices", "available"])
+        .output()
+        .is_ok_and(|o| String::from_utf8_lossy(&o.stdout).contains("iPhone"));
+    Ok(json!({
+        "apps": apps,
+        "missing": missing,
+        "toolchain": {
+            "xcode": ok(Command::new("xcrun").args(["--find", "xcodebuild"])),
+            "android_sdk": std::env::var_os("ANDROID_HOME").or_else(|| std::env::var_os("ANDROID_SDK_ROOT")).is_some_and(|p| Path::new(&p).is_dir()),
+            "emulator": avds,
+            "simulator": sims,
+        },
+        "uploads": {
+            "ios": caps.iter().any(|c| c == "upload:ios"),
+            "android": caps.iter().any(|c| c == "upload:android"),
+        },
+    }))
+}
+
+/// Clones an app the queue knows into `~/Workspace`, when the person clicks Clone.
+pub fn clone_app(home: &Path, key: &str) -> Result<PathBuf> {
+    let key = normalize_key(key);
+    let (repo, sub) = key.split_once('#').unwrap_or((key.as_str(), ""));
+    let name = repo.rsplit('/').next().unwrap_or("app");
+    let ws = PathBuf::from(std::env::var("HOME").context("HOME is not set")?).join("Workspace");
+    let dest = ws.join(name);
+    if dest.exists() {
+        bail!(
+            "{} already exists; if it's this app, its remote doesn't match {repo}",
+            dest.display()
+        );
+    }
+    fs::create_dir_all(&ws)?;
+    let out = Command::new("git")
+        .args(["clone", "--quiet", &format!("https://{repo}.git")])
+        .arg(&dest)
+        .output()?;
+    if !out.status.success() {
+        bail!(
+            "git clone failed: {}",
+            String::from_utf8_lossy(&out.stderr).trim()
+        );
+    }
+    let app = dest.join(sub);
+    add_app(home, &app)?;
+    Ok(app)
+}
+
+/// The queue as the runner app shows it: what this Mac could take next, and what it ran lately.
+pub fn queue_view(home: &Path, slots: BTreeMap<String, usize>) -> Result<Value> {
+    let (c, q) = Queue::open(home)?;
+    let jobs = q.json("GET", "/jobs?limit=100", None)?;
+    let (caps, _) = capabilities(home, slots);
+    let can = |j: &Value| {
+        let pinned_ok = j["pin"].as_str().is_none_or(|p| p == c.name);
+        let needs: Vec<&str> = j["needs"]["caps"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(|c| c.as_str())
+            .collect();
+        pinned_ok && needs.iter().all(|n| caps.iter().any(|c| c == n))
+    };
+    let list = jobs.as_array().cloned().unwrap_or_default();
+    let mut upcoming: Vec<&Value> = list
+        .iter()
+        .filter(|j| j["status"] == "queued" && can(j))
+        .collect();
+    upcoming.reverse(); // oldest first: the order this Mac takes them
+    let recent: Vec<&Value> = list
+        .iter()
+        .filter(|j| {
+            j["runner"] == c.name.as_str()
+                && !matches!(j["status"].as_str(), Some("queued" | "running"))
+        })
+        .take(10)
+        .collect();
+    Ok(json!({ "name": c.name, "upcoming": upcoming, "recent": recent }))
 }
 
 /// Forgets the queue on this Mac, and revokes its token there when it still can.
@@ -740,7 +949,7 @@ pub async fn run(d: S) {
                 Err(e) => eprintln!("runner: {e}"),
             }
         }
-        let room = ["ios", "android"].iter().any(|l| d.lane_has_room(l));
+        let room = !paused(&home) && ["ios", "android"].iter().any(|l| d.lane_has_room(l));
         let claimed = if room {
             let (d2, c2) = (d.clone(), cfg.clone());
             match tokio::task::spawn_blocking(move || claim(&d2, &c2)).await {

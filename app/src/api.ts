@@ -155,6 +155,25 @@ export function iconUrl(token: string, project: string): string {
   return `${base()}/icon?project=${encodeURIComponent(project)}&token=${token}`;
 }
 
+/** This Mac's link to a shared build queue (src/daemon.rs runner_status); null when it has none. */
+export async function queueLink(token: string): Promise<{ kind: string; name: string; url: string } | null> {
+  const status = await request<{ queue: { kind: string; name: string; url: string } | null }>(token, 'GET', '/runner/status');
+  return status.queue;
+}
+
+/** One app's signing files, secrets and store keys, written to the Desktop for a build Mac. */
+export interface Exported {
+  files: number;
+  passphrase: string;
+  path: string;
+  secrets: number;
+  store: boolean;
+}
+
+export function exportApp(token: string, project: string): Promise<Exported> {
+  return request(token, 'POST', '/app/export', { project });
+}
+
 /** A Mac asking to join this Mac's shared queue, with the code it shows (src/runner.rs). */
 export interface PendingJoin {
   code: string;

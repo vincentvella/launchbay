@@ -1,0 +1,187 @@
+import { addExitListener, addOutputListener, spawn } from 'basalt-subprocess';
+
+import { shellQuote } from './shell';
+
+// shortcut: runShell, readToken, bundledCli and installService are copied from ../app/src/api.ts;
+// share them once a third app needs them.
+
+/** Set by readToken from LAUNCHBAY_PORT, like the CLI; 7717 by default. */
+let port = 7717;
+const base = (): string => `http://127.0.0.1:${port}`;
+
+export class ApiError extends Error {}
+
+export interface ShellResult {
+  code: number;
+  stderr: string;
+  stdout: string;
+}
+
+/** The daemon's response body when a request fails is a plain-text explanation. */
+async function request<T>(token: string, method: 'GET' | 'POST', path: string, body?: unknown): Promise<T> {
+  const res = await fetch(`${base()}${path}`, {
+    body: body === undefined ? undefined : JSON.stringify(body),
+    headers: { Authorization: `Bearer ${token}`, 'Content-Type': 'application/json' },
+    method,
+  });
+  const text = await res.text();
+  if (!res.ok) {
+    throw new ApiError(text || `HTTP ${res.status}`);
+  }
+  return JSON.parse(text);
+}
+
+/** Mirrors the fields of the daemon's `Job` (src/db.rs) this app shows. */
+export interface LocalJob {
+  cmd: string[];
+  cwd: string;
+  id: number;
+  started_at: number | null;
+  status: string;
+}
+
+/** Mirrors /runner/status (src/daemon.rs). */
+export interface RunnerStatus {
+  building: { job: LocalJob; remote: number }[];
+  joining: { code: string; name: string; status: 'waiting'; url: string } | { error: string; status: 'failed' } | null;
+  paused: boolean;
+  queue: { kind: string; name: string; url: string } | null;
+  version: string;
+}
+
+export interface AppReadiness {
+  android: string[];
+  ios: string[];
+  key: string;
+  path: string;
+}
+
+/** Mirrors runner::readiness (src/runner.rs). */
+export interface Readiness {
+  apps: AppReadiness[];
+  missing: { clone: string; key: string }[];
+  toolchain: { android_sdk: boolean; emulator: boolean; simulator: boolean; xcode: boolean };
+  uploads: { android: boolean; ios: boolean };
+}
+
+/** A job on the shared queue (queue/src/index.ts), as this app reads it. */
+export interface SharedJob {
+  error: string | null;
+  finished: number | null;
+  id: number;
+  needs: { caps: string[]; platform: string };
+  pin: string | null;
+  runner: string | null;
+  spec: { app?: string; git_ref?: string; submit?: boolean };
+  started: number | null;
+  status: string;
+}
+
+export interface QueueView {
+  name: string;
+  recent: SharedJob[];
+  upcoming: SharedJob[];
+}
+
+export interface Imported {
+  app: string;
+  files: string[];
+  restarting: boolean;
+  secrets: string[];
+  store: string[];
+}
+
+export const runnerStatus = (token: string): Promise<RunnerStatus> => request(token, 'GET', '/runner/status');
+export const readiness = (token: string): Promise<Readiness> => request(token, 'GET', '/runner/readiness');
+export const queueView = (token: string): Promise<QueueView> => request(token, 'GET', '/runner/queue');
+export const join = (token: string, url: string, name: string): Promise<{ code: string }> =>
+  request(token, 'POST', '/runner/join', { name, url });
+export const cloneApp = (token: string, key: string): Promise<{ path: string }> =>
+  request(token, 'POST', '/runner/clone', { key });
+export const importFile = (token: string, path: string, passphrase: string): Promise<Imported> =>
+  request(token, 'POST', '/runner/import', { passphrase, path });
+export const setPaused = (token: string, paused: boolean): Promise<{ paused: boolean }> =>
+  request(token, 'POST', '/runner/pause', { paused });
+
+/** A local job's whole log; the daemon serves it as plain text. */
+export async function jobLog(token: string, id: number): Promise<string> {
+  const res = await fetch(`${base()}/jobs/${id}/log`, { headers: { Authorization: `Bearer ${token}` } });
+  return res.ok ? res.text() : '';
+}
+
+/** Runs a shell command line to the end and collects its output. */
+export function runShell(command: string): Promise<ShellResult> {
+  return new Promise((resolve, reject) => {
+    const out = new Map<number, { stderr: string; stdout: string }>();
+    const exits = new Map<number, number>();
+    let pid: number | null = null;
+
+    function settle(): void {
+      if (pid === null || !exits.has(pid)) {
+        return;
+      }
+      outputSub.remove();
+      exitSub.remove();
+      const { stderr, stdout } = out.get(pid) ?? { stderr: '', stdout: '' };
+      resolve({ code: exits.get(pid) ?? -1, stderr, stdout });
+    }
+
+    const outputSub = addOutputListener((e) => {
+      const seen = out.get(e.pid) ?? { stderr: '', stdout: '' };
+      out.set(e.pid, { ...seen, [e.stream]: seen[e.stream] + e.data });
+    });
+    const exitSub = addExitListener((e) => {
+      exits.set(e.pid, e.code);
+      settle();
+    });
+    spawn({ command }).then(
+      (started) => {
+        pid = started;
+        settle();
+      },
+      (error: unknown) => {
+        outputSub.remove();
+        exitSub.remove();
+        reject(error instanceof Error ? error : new ApiError(String(error)));
+      },
+    );
+  });
+}
+
+export async function readToken(): Promise<string> {
+  // The same LAUNCHBAY_PORT / LAUNCHBAY_HOME the CLI reads.
+  const { code, stdout } = await runShell('echo "${LAUNCHBAY_PORT:-7717}"; cat "${LAUNCHBAY_HOME:-$HOME/.launchbay}/token"');
+  const [portLine = '', token = ''] = stdout.trim().split('\n');
+  port = Number(portLine) || port;
+  if (code !== 0 || !token) {
+    throw new ApiError('no launchbay token yet');
+  }
+  return token;
+}
+
+/** The launchbay command this app carries (basalt.resources in app.json). */
+export async function bundledCli(resources: string): Promise<string | null> {
+  const cli = `${resources}/bin/launchbay`;
+  const { code } = await runShell(`test -x ${shellQuote(cli)}`);
+  return code === 0 ? cli : null;
+}
+
+/**
+ * Runs `launchbay service install` from the user's login shell, so the daemon gets the PATH,
+ * JAVA_HOME and ANDROID_HOME builds need; the app itself has macOS's bare GUI environment.
+ */
+export function installService(cli: string): Promise<ShellResult> {
+  return runShell(`exec "\${SHELL:-/bin/zsh}" -ilc '"$0" service install' ${shellQuote(cli)}`);
+}
+
+/** This Mac's local host name, as a queue name: lowercase letters, digits and -. */
+export async function hostName(): Promise<string> {
+  const { stdout } = await runShell('scutil --get LocalHostName');
+  return (
+    stdout
+      .trim()
+      .toLowerCase()
+      .replace(/[^a-z0-9-]/g, '-')
+      .slice(0, 40) || 'mac'
+  );
+}

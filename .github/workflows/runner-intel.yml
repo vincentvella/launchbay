@@ -1,0 +1,48 @@
+name: Launchbay Runner (Intel)
+
+# An x86_64 build of Launchbay Runner, the build Mac's app, for Intel Mac minis: Basalt compiles
+# for the machine it runs on, and the Homebrew libraries it embeds are that machine's, so an Intel
+# build needs an Intel Mac. It takes a while (Hermes and React Native's C++ from source), so it
+# runs when asked, when the runner app changes, and on main; not on every pull request.
+on:
+  workflow_dispatch:
+  push:
+    branches: [main]
+    paths: ["runner/**", "src/**", "Cargo.*", ".github/workflows/runner-intel.yml"]
+  pull_request:
+    paths: ["runner/**", ".github/workflows/runner-intel.yml"]
+
+jobs:
+  build:
+    runs-on: macos-15-intel
+    timeout-minutes: 120
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - uses: oven-sh/setup-bun@v2
+        with: { bun-version: latest }
+      # What Basalt builds with and the app embeds (see the package step's "embedded" line).
+      - run: brew install cmake ninja boost fmt double-conversion glog openssl
+      - name: Basalt's build cache
+        uses: actions/cache@v4
+        with:
+          path: runner/.basalt
+          key: basalt-x86_64-${{ hashFiles('runner/bun.lock') }}
+      - name: Build
+        working-directory: runner
+        run: |
+          bun install --frozen-lockfile
+          bun run package
+      - name: Check it's Intel code
+        run: |
+          app="runner/build/release/Launchbay Runner.app"
+          lipo -archs "$app/Contents/MacOS/basalt_appkit" | tee /dev/stderr | grep -qx x86_64
+          lipo -archs "$app/Contents/Resources/bin/launchbay" | grep -qx x86_64
+      - name: Zip
+        run: ditto -c -k --keepParent "runner/build/release/Launchbay Runner.app" Launchbay-Runner-x86_64.zip
+      - uses: actions/upload-artifact@v4
+        with:
+          name: Launchbay-Runner-x86_64
+          path: Launchbay-Runner-x86_64.zip
+          retention-days: 14

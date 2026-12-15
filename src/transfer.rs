@@ -234,6 +234,11 @@ fn write_private(path: &Path, data: &[u8], force: bool) -> Result<bool> {
     Ok(true)
 }
 
+/// Writes a sealed file readable only by this user (it's encrypted, but nobody else needs it).
+pub fn save_sealed(path: &Path, data: &[u8]) -> Result<()> {
+    write_private(path, data, true).map(drop)
+}
+
 /// What an import did, for the summary.
 #[derive(Default, Debug)]
 pub struct Imported {

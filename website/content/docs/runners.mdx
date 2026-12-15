@@ -47,24 +47,34 @@ launch test and the upload itself.
 
 ## Setting up a Mac
 
-The toolchain is the part only you can do: Xcode and the Android SDK, as for building on one Mac
-([Builds](/docs/builds)). Then:
+A build Mac runs **Launchbay Runner**, a small app that sets the Mac up and then shows what it's
+doing: the build it's running with its log, what's next in the queue for it, its recent builds,
+and a switch to pause it. Nothing on it needs the terminal.
 
-1. **`launchbay runner setup <url>`** on the new Mac. It joins the queue and waits for approval;
-   on a Mac already on the queue, Launchbay shows a notification and an **Approve** banner with
-   the code the new Mac printed (or run `launchbay runner approve <code>` there). It then finds
-   this Mac's checkouts of the queue's apps in `~/Workspace`, `~/Developer`, `~/Projects`,
-   `~/code`, `~/src`, `~/dev` and `~/Documents/GitHub`, and ends with what's left to do, each with
-   the command that fixes it. Run it again after each fix.
-2. **`launchbay app export`** on a Mac that builds the app writes one encrypted file to its
-   Desktop: the files `credentials.json` names (the Android keystore), `credentials.json` itself,
-   the app's `launchbay secret` values (a secret that's a file's path, like `GOOGLE_SERVICES_FILE`,
-   travels as the file), and the App Store Connect and Google Play credentials
-   (`--no-store-keys` leaves those out). It prints a passphrase, once.
-3. AirDrop the file, and **`launchbay app import <file>`** on the new Mac, typing the passphrase.
-   It finds the app's checkout, puts the files in it, the secrets in the keychain (file secrets
-   under `~/.launchbay/files/`), and the store credentials in `~/.launchbay/env`, which Launchbay
-   reads at start, then restarts its daemon so uploads work.
+The toolchain is the part only you can do: Xcode, and Android Studio with its SDK and an emulator
+(an x86_64 image on an Intel Mac). Then:
+
+1. **Open Launchbay Runner** and press **Set up**: Launchbay's background service, which takes the
+   builds, starts at login.
+2. **Join your build queue.** Paste the queue's address, which Launchbay on your laptop shows under
+   **Build Macs**, and press Join. The Runner shows a code; your laptop's Launchbay shows a banner
+   with the same code and an **Approve** button.
+3. **The checklist** shows what this Mac has and lacks for each app the queue knows, and finds
+   your checkouts of them in `~/Workspace`, `~/Developer`, `~/Projects`, `~/code`, `~/src`, `~/dev`
+   and `~/Documents/GitHub`. An app it can't find has a **Clone** button.
+4. **Signing keys and secrets:** on the laptop, **Build Macs**, **Export** next to the app writes
+   one encrypted file to the Desktop and shows its passphrase once. AirDrop it, drop it on the
+   Runner's window (or **Choose file…**), and type the passphrase. It carries the files
+   `credentials.json` names (the Android keystore), `credentials.json` itself, the app's secrets
+   (a secret that's a file, like `GOOGLE_SERVICES_FILE`, travels as the file), and the App Store
+   Connect and Google Play credentials, so this Mac uploads what it builds.
+
+Launchbay Runner is built from `runner/` in the repo (`bun run package`). The Intel build, for
+Intel Mac minis, comes from the **Launchbay Runner (Intel)** workflow on GitHub Actions, as a zip
+to download.
+
+The same from a terminal: `launchbay runner setup <url>`, `launchbay app export` on the laptop and
+`launchbay app import <file>` on the build Mac.
 
 The file never goes near the queue, and without its passphrase it's useless: it's encrypted with
 [age](https://age-encryption.org), so `age -d` opens it too. A Mac that only queues and watches

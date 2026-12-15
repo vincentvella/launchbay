@@ -45,6 +45,19 @@ jobs:
       - run: bun run typecheck
       - run: bun run test
 
+  runner:
+    runs-on: ubuntu-latest
+    defaults:
+      run: { working-directory: runner }
+    steps:
+      - uses: actions/checkout@v4
+      - uses: oven-sh/setup-bun@v2
+        with: { bun-version: latest }
+      - run: bun install --frozen-lockfile
+      - run: bun run lint
+      - run: bun run typecheck
+      - run: bun run test
+
   queue:
     runs-on: ubuntu-latest
     defaults:
