@@ -1463,7 +1463,14 @@ fn runner_setup(
     register_local_apps(home);
 
     let (_, q) = runner::Queue::open(home)?;
-    let keys: Vec<String> = serde_json::from_value(q.json("GET", "/apps", None)?)?;
+    // Names registered by 0.3.0 kept the repo's case: fold them into today's spelling.
+    let mut keys: Vec<String> =
+        serde_json::from_value::<Vec<String>>(q.json("GET", "/apps", None)?)?
+            .iter()
+            .map(|k| runner::normalize_key(k))
+            .collect();
+    keys.sort();
+    keys.dedup();
     let mine = runner::apps(home);
     let found = runner::find_checkouts(&runner::search_dirs(), &keys);
     let mut todo: Vec<String> = Vec::new();

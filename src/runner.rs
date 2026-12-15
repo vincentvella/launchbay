@@ -324,9 +324,10 @@ pub async fn watch_joins(d: S) {
 
 // ---- apps: the queue's names for them, and this Mac's checkouts ----
 
-/// A git remote without its scheme, user, `.git` or trailing slash, so the SSH and HTTPS
-/// spellings of one repo agree: `git@github.com:a/b.git` and `https://github.com/a/b` are both
-/// `github.com/a/b`.
+/// A git remote without its scheme, user, `.git` or trailing slash, lowercased, so every
+/// spelling of one repo agrees: `git@github.com:A/B.git` and `https://github.com/a/b` are both
+/// `github.com/a/b`. GitHub, GitLab and Bitbucket ignore case in owner and repo names, so a
+/// checkout cloned as `Caliburr` and one cloned as `caliburr` are the same app.
 pub fn normalize_remote(url: &str) -> String {
     let mut s = url.trim().to_string();
     for scheme in ["https://", "http://", "ssh://", "git://"] {
@@ -351,9 +352,15 @@ pub fn normalize_remote(url: &str) -> String {
     }
     let s = s.trim_end_matches('/');
     let s = s.strip_suffix(".git").unwrap_or(s);
-    match s.split_once('/') {
-        Some((host, path)) => format!("{}/{path}", host.to_lowercase()),
-        None => s.to_lowercase(),
+    s.to_lowercase()
+}
+
+/// An app key in today's spelling: its repo part lowercased (as [`normalize_remote`] does), its
+/// subfolder kept as it is on disk. Keys registered by Launchbay 0.3.0 kept the repo's case.
+pub fn normalize_key(key: &str) -> String {
+    match key.split_once('#') {
+        Some((repo, sub)) => format!("{}#{sub}", repo.to_lowercase()),
+        None => key.to_lowercase(),
     }
 }
 
@@ -396,10 +403,14 @@ fn apps_path(home: &Path) -> PathBuf {
 }
 
 pub fn apps(home: &Path) -> BTreeMap<String, PathBuf> {
-    fs::read(apps_path(home))
+    let saved: BTreeMap<String, PathBuf> = fs::read(apps_path(home))
         .ok()
         .and_then(|b| serde_json::from_slice(&b).ok())
-        .unwrap_or_default()
+        .unwrap_or_default();
+    saved
+        .into_iter()
+        .map(|(k, v)| (normalize_key(&k), v))
+        .collect()
 }
 
 fn save_apps(home: &Path, apps: &BTreeMap<String, PathBuf>) -> Result<()> {
@@ -803,12 +814,14 @@ fn start(d: &S, spec: &Value, remote: i64) -> Result<i64> {
     if spec.kind != "build" {
         bail!("a {:?} job; this Launchbay only runs builds", spec.kind);
     }
-    let project = apps(d.home()).remove(&spec.app).with_context(|| {
-        format!(
-            "no checkout of {} on this Mac (`launchbay runner app add`)",
-            spec.app
-        )
-    })?;
+    let project = apps(d.home())
+        .remove(&normalize_key(&spec.app))
+        .with_context(|| {
+            format!(
+                "no checkout of {} on this Mac (`launchbay runner app add`)",
+                spec.app
+            )
+        })?;
     git(&project, &["fetch", "--quiet", "origin", &spec.commit])
         .with_context(|| format!("fetching {}", spec.commit))?;
     let cmd = build_cmd(&spec, &project)?;
@@ -1000,13 +1013,35 @@ mod tests {
         ] {
             assert_eq!(
                 normalize_remote(url),
-                "github.com/VincentVella/caliburr",
+                "github.com/vincentvella/caliburr",
                 "{url}"
             );
         }
         assert_eq!(
             normalize_remote("ssh://git@host.example:2222/a/b.git"),
             "host.example:2222/a/b"
+        );
+    }
+
+    #[test]
+    fn keys_ignore_the_repos_case_but_keep_the_subfolders() {
+        assert_eq!(
+            normalize_key("github.com/VincentVella/Caliburr"),
+            "github.com/vincentvella/caliburr"
+        );
+        assert_eq!(
+            normalize_key("github.com/A/Mono#apps/Mobile"),
+            "github.com/a/mono#apps/Mobile"
+        );
+        let home = crate::submit::tests::tempdir::Dir::new();
+        fs::write(
+            apps_path(&home.0),
+            r#"{"github.com/VincentVella/Caliburr": "/w/caliburr"}"#,
+        )
+        .unwrap();
+        assert_eq!(
+            apps(&home.0)["github.com/vincentvella/caliburr"],
+            PathBuf::from("/w/caliburr")
         );
     }
 
