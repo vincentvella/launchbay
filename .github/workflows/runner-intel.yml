@@ -2,30 +2,63 @@ name: Launchbay Runner (Intel)
 
 # An x86_64 build of Launchbay Runner, the build Mac's app, for Intel Mac minis: Basalt compiles
 # for the machine it runs on, and the Homebrew libraries it embeds are that machine's, so an Intel
-# build needs an Intel Mac. It takes a while (Hermes and React Native's C++ from source), so it
-# runs when asked, when the runner app changes, and on main; not on every pull request.
+# build needs an Intel Mac. A first run is slow: Homebrew compiles Boost, ICU and OpenSSL for Intel
+# (about 75 minutes) and Basalt compiles Hermes and React Native's C++ (about 35); both are cached,
+# saved even when a run fails, so later runs skip most of it. It runs when asked, on main when the
+# app changes, and when this file changes; scripts/sign-runner.sh signs and notarizes what it builds.
 on:
   workflow_dispatch:
   push:
     branches: [main]
     paths: ["runner/**", "src/**", "Cargo.*", ".github/workflows/runner-intel.yml"]
   pull_request:
-    paths: ["runner/**", ".github/workflows/runner-intel.yml"]
+    paths: [".github/workflows/runner-intel.yml"]
 
 jobs:
   build:
     runs-on: macos-15-intel
-    timeout-minutes: 120
+    timeout-minutes: 300
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
       - uses: oven-sh/setup-bun@v2
         with: { bun-version: latest }
-      # What Basalt builds with and the app embeds (see the package step's "embedded" line).
-      - run: brew install cmake ninja boost fmt double-conversion glog openssl
-      - name: Basalt's build cache
-        uses: actions/cache@v4
+      # What Basalt builds with and the app embeds (see the package step's "embedded" line), and
+      # every package they need: the folders to cache.
+      - name: Homebrew packages
+        id: brew-paths
+        env: { FORMULAE: cmake ninja boost fmt double-conversion glog openssl }
+        run: |
+          {
+            echo "paths<<EOF"
+            for f in $FORMULAE $(brew deps --union $FORMULAE); do
+              echo "/usr/local/Cellar/$f"
+              echo "/usr/local/opt/$f"
+            done
+            echo EOF
+            echo "key=brew-x86_64-v1-$(echo $FORMULAE $(brew deps --union $FORMULAE) | shasum | cut -c1-12)"
+          } >> "$GITHUB_OUTPUT"
+      - name: Restore Homebrew packages
+        id: brew-cache
+        uses: actions/cache/restore@v4
+        with:
+          path: ${{ steps.brew-paths.outputs.paths }}
+          key: ${{ steps.brew-paths.outputs.key }}
+      - name: Install Homebrew packages
+        env: { HOMEBREW_NO_AUTO_UPDATE: 1, HOMEBREW_NO_INSTALL_UPGRADE: 1 }
+        run: |
+          brew install cmake ninja boost fmt double-conversion glog openssl
+          brew link --overwrite cmake ninja || true
+      - name: Save Homebrew packages
+        if: always() && steps.brew-cache.outputs.cache-hit != 'true'
+        uses: actions/cache/save@v4
+        with:
+          path: ${{ steps.brew-paths.outputs.paths }}
+          key: ${{ steps.brew-paths.outputs.key }}
+      - name: Restore Basalt's build cache
+        id: basalt-cache
+        uses: actions/cache/restore@v4
         with:
           path: runner/.basalt
           key: basalt-x86_64-${{ hashFiles('runner/bun.lock') }}
@@ -34,6 +67,12 @@ jobs:
         run: |
           bun install --frozen-lockfile
           bun run package
+      - name: Save Basalt's build cache
+        if: always() && steps.basalt-cache.outputs.cache-hit != 'true'
+        uses: actions/cache/save@v4
+        with:
+          path: runner/.basalt
+          key: basalt-x86_64-${{ hashFiles('runner/bun.lock') }}
       - name: Check it's Intel code
         run: |
           app="runner/build/release/Launchbay Runner.app"
