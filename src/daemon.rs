@@ -137,6 +137,14 @@ pub async fn run(
         .route("/prune", post(prune_handler))
         .route("/queue/joins", get(queue_joins))
         .route("/queue/approve", post(queue_approve))
+        .route("/runner/status", get(runner_status))
+        .route("/runner/readiness", get(runner_readiness))
+        .route("/runner/join", post(runner_join))
+        .route("/runner/clone", post(runner_clone))
+        .route("/runner/import", post(runner_import))
+        .route("/runner/pause", post(runner_pause))
+        .route("/runner/queue", get(runner_queue))
+        .route("/app/export", post(app_export))
         .layer(middleware::from_fn_with_state(d.clone(), auth))
         .with_state(d.clone());
     eprintln!(
@@ -496,6 +504,190 @@ async fn add(State(d): State<S>, Json(j): Json<NewJob>) -> ApiResult<Json<Job>> 
 }
 
 // ---- for runner mode (crate::runner), which runs a shared queue's jobs as local ones ----
+
+// ---- the runner app's endpoints: a build Mac set up and watched without the terminal ----
+
+/// Runs blocking work (git, the queue, the keychain) off the runtime; errors become 400s.
+async fn blocking<T: Send + 'static>(
+    f: impl FnOnce() -> Result<T> + Send + 'static,
+) -> ApiResult<T> {
+    tokio::task::spawn_blocking(f)
+        .await
+        .map_err(ise)?
+        .map_err(|e| bad(format!("{e:#}")))
+}
+
+/// On a queue or not, a join under way, paused, and the shared jobs this Mac is running.
+async fn runner_status(State(d): State<S>) -> ApiResult<Json<Value>> {
+    let cfg = crate::runner::config(&d.home);
+    let building: Vec<Value> = d
+        .with_db(|db| db.unreported_remote())
+        .map_err(ise)?
+        .into_iter()
+        .filter_map(|(local, remote, _)| {
+            let j = d.job(local)?;
+            Some(json!({ "remote": remote, "job": j }))
+        })
+        .collect();
+    Ok(Json(json!({
+        "version": env!("CARGO_PKG_VERSION"),
+        "queue": cfg.map(|c| json!({ "url": c.url, "name": c.name, "kind": c.kind })),
+        "joining": crate::runner::joining(),
+        "paused": crate::runner::paused(&d.home),
+        "building": building,
+    })))
+}
+
+async fn runner_readiness(State(d): State<S>) -> ApiResult<Json<Value>> {
+    let home = d.home.clone();
+    blocking(move || crate::runner::readiness(&home))
+        .await
+        .map(Json)
+}
+
+#[derive(Deserialize)]
+struct RunnerJoin {
+    url: String,
+    name: String,
+}
+
+/// Starts joining; the code comes back at once, and /runner/status follows the approval.
+async fn runner_join(State(d): State<S>, Json(j): Json<RunnerJoin>) -> ApiResult<Json<Value>> {
+    let home = d.home.clone();
+    // The apps this Mac has built, for the queue's list, once it's in.
+    let projects: Vec<PathBuf> = d
+        .with_db(|db| db.projects())
+        .unwrap_or_default()
+        .into_iter()
+        .map(PathBuf::from)
+        .collect();
+    let code = blocking(move || {
+        let h2 = home.clone();
+        crate::runner::start_join(&home, &j.url, &j.name, move || {
+            let mut all = projects;
+            all.extend(crate::runner::apps(&h2).into_values());
+            let _ = crate::runner::register_apps(&h2, &all);
+        })
+    })
+    .await?;
+    Ok(Json(json!({ "code": code })))
+}
+
+#[derive(Deserialize)]
+struct RunnerClone {
+    key: String,
+}
+
+async fn runner_clone(State(d): State<S>, Json(c): Json<RunnerClone>) -> ApiResult<Json<Value>> {
+    let home = d.home.clone();
+    let path = blocking(move || crate::runner::clone_app(&home, &c.key)).await?;
+    Ok(Json(json!({ "path": path })))
+}
+
+#[derive(Deserialize)]
+struct RunnerImport {
+    path: String,
+    passphrase: String,
+}
+
+/// Puts an exported app file in place; with store keys, restarts the daemon so builds see them.
+async fn runner_import(State(d): State<S>, Json(i): Json<RunnerImport>) -> ApiResult<Json<Value>> {
+    let home = d.home.clone();
+    let (app, done) = blocking(move || {
+        let data = std::fs::read(&i.path).with_context(|| i.path.clone())?;
+        let bundle = crate::transfer::open(&data, &i.passphrase)?;
+        let project = crate::runner::apps(&home)
+            .remove(&crate::runner::normalize_key(&bundle.app))
+            .or_else(|| {
+                crate::runner::find_checkouts(
+                    &crate::runner::search_dirs(),
+                    std::slice::from_ref(&bundle.app),
+                )
+                .remove(&bundle.app)
+            })
+            .with_context(|| {
+                format!("no checkout of {} on this Mac; clone it first", bundle.app)
+            })?;
+        let user = PathBuf::from(std::env::var("HOME").context("HOME is not set")?);
+        let done = crate::transfer::install(&home, &user, &project, &bundle, false)?;
+        crate::runner::add_app(&home, &project)?;
+        Ok((bundle.app, done))
+    })
+    .await?;
+    let restart = !done.store.is_empty();
+    if restart {
+        // After answering: launchd restarts the daemon, which reads ~/.launchbay/env at start.
+        std::thread::spawn(|| {
+            std::thread::sleep(Duration::from_secs(1));
+            let _ = crate::service::restart();
+        });
+    }
+    Ok(Json(json!({
+        "app": app,
+        "files": done.files,
+        "secrets": done.secrets,
+        "store": done.store,
+        "restarting": restart,
+    })))
+}
+
+#[derive(Deserialize)]
+struct RunnerPause {
+    paused: bool,
+}
+
+async fn runner_pause(State(d): State<S>, Json(p): Json<RunnerPause>) -> ApiResult<Json<Value>> {
+    crate::runner::set_paused(&d.home, p.paused).map_err(ise)?;
+    Ok(Json(json!({ "paused": p.paused })))
+}
+
+async fn runner_queue(State(d): State<S>) -> ApiResult<Json<Value>> {
+    let home = d.home.clone();
+    let slots: std::collections::BTreeMap<String, usize> = ["ios", "android"]
+        .iter()
+        .map(|l| (l.to_string(), d.limit(l)))
+        .collect();
+    blocking(move || crate::runner::queue_view(&home, slots))
+        .await
+        .map(Json)
+}
+
+#[derive(Deserialize)]
+struct AppExport {
+    project: String,
+}
+
+/// From the app: writes one app's signing files, secrets and store keys to the Desktop as one
+/// encrypted file, for a build Mac's Launchbay Runner; the passphrase comes back once.
+async fn app_export(State(d): State<S>, Json(e): Json<AppExport>) -> ApiResult<Json<Value>> {
+    let home = d.home.clone();
+    blocking(move || {
+        let project = PathBuf::from(&e.project);
+        // The daemon's own environment is what it uploads with.
+        let env: std::collections::BTreeMap<String, String> = std::env::vars()
+            .filter(|(k, _)| k.starts_with("LAUNCHBAY_"))
+            .collect();
+        let bundle = crate::transfer::collect(&home, &project, true, &env)?;
+        let name = project
+            .file_name()
+            .map(|n| n.to_string_lossy().into_owned())
+            .unwrap_or_else(|| "app".into());
+        let out = PathBuf::from(std::env::var("HOME").context("HOME is not set")?)
+            .join("Desktop")
+            .join(format!("{name}.launchbay"));
+        let pass = crate::transfer::passphrase()?;
+        crate::transfer::save_sealed(&out, &crate::transfer::seal(&bundle, &pass)?)?;
+        Ok(json!({
+            "path": out,
+            "passphrase": pass,
+            "files": bundle.files.len(),
+            "secrets": bundle.secrets.len(),
+            "store": bundle.store.is_some(),
+        }))
+    })
+    .await
+    .map(Json)
+}
 
 /// Macs asking to join this Mac's shared queue, each with the code it shows.
 async fn queue_joins(State(d): State<S>) -> Json<Value> {

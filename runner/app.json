@@ -1,0 +1,20 @@
+{
+  "expo": {
+    "name": "Launchbay Runner",
+    "slug": "launchbay-runner",
+    "version": "0.3.1",
+    "icon": "./assets/icon.png",
+    "userInterfaceStyle": "automatic",
+    "ios": {
+      "bundleIdentifier": "com.vincentvella.launchbay.runner"
+    }
+  },
+  "basalt": {
+    "desktops": [
+      "macos"
+    ],
+    "resources": {
+      "bin/launchbay": "../target/release/launchbay"
+    }
+  }
+}

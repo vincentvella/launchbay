@@ -6,6 +6,7 @@ import { Text, View } from 'react-native';
 
 import type { Job } from './src/api';
 import { bundledCli, installService } from './src/api';
+import { BuildMacsView } from './src/components/BuildMacsView';
 import { Button } from './src/components/Button';
 import { HistoryView } from './src/components/HistoryView';
 import { JobDetail } from './src/components/JobDetail';
@@ -100,7 +101,7 @@ export default function App() {
   const now = useNow();
   const [selectedId, setSelectedId] = useState<number | null>(null);
   const [showForm, setShowForm] = useState(false);
-  const [view, setView] = useState<'history' | 'jobs' | 'listings'>('jobs');
+  const [view, setView] = useState<'history' | 'jobs' | 'listings' | 'macs'>('jobs');
 
   useEffect(() => {
     windowControl.setMinimumSize(900, 560);
@@ -131,6 +132,7 @@ export default function App() {
           <Button label="Jobs" onPress={() => setView('jobs')} primary={view === 'jobs'} />
           <Button label="History" onPress={() => setView('history')} primary={view === 'history'} />
           <Button label="Store listings" onPress={() => setView('listings')} primary={view === 'listings'} />
+          <Button label="Build Macs" onPress={() => setView('macs')} primary={view === 'macs'} />
         </View>
         <View className="ml-auto">
           <Button
@@ -149,6 +151,8 @@ export default function App() {
         <HistoryView jobs={jobs} onSelect={openJob} token={token} />
       ) : view === 'listings' && token ? (
         <ListingsView jobs={jobs} token={token} />
+      ) : view === 'macs' && token ? (
+        <BuildMacsView token={token} />
       ) : (
         <View className="flex-1 flex-row">
           <View className="w-[380px] border-r border-stone-200 bg-white dark:border-stone-800 dark:bg-stone-900">
