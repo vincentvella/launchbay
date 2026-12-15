@@ -1,0 +1,11 @@
+{
+  "$schema": "node_modules/wrangler/config-schema.json",
+  "name": "launchbay-queue",
+  "main": "src/index.ts",
+  "compatibility_date": "2026-11-01",
+  "durable_objects": {
+    "bindings": [{ "name": "QUEUE", "class_name": "Queue" }]
+  },
+  "migrations": [{ "tag": "v1", "new_sqlite_classes": ["Queue"] }],
+  "observability": { "enabled": true }
+}
