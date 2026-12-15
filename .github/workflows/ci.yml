@@ -16,6 +16,9 @@ jobs:
       - run: cargo test
       # The queue end to end against a real daemon; needs jq and curl, which the runner has.
       - run: scripts/e2e.sh
+      - uses: oven-sh/setup-bun@v2
+        with: { bun-version: latest }
+      - run: scripts/e2e-runner.sh
 
   # The macOS-only paths (keychain secrets, plutil, the iOS signing script's callers,
   # notifications) never run on Linux. fmt and clippy above are platform-independent enough; this

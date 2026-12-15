@@ -1,0 +1,903 @@
+//! Runner mode: this Mac takes builds from a shared queue (`queue/`, a Cloudflare Worker every
+//! Mac dials out to) and runs them as ordinary local jobs, streaming the log back and reporting
+//! how they ended. Nothing connects in to the Mac.
+//!
+//! The queue knows apps by their git remote and subfolder (`github.com/vincentvella/caliburr`),
+//! never by a path, so each Mac maps an app to its own checkout (`launchbay runner app add`).
+//! A shared build names a commit; the runner fetches it into that checkout's repo and builds it
+//! with `--git-ref`, which never touches the working tree.
+use crate::daemon::{S, cancel_job, queue_remote};
+use anyhow::{Context, Result, bail};
+use serde::{Deserialize, Serialize};
+use serde_json::{Value, json};
+use std::{
+    collections::BTreeMap,
+    fs,
+    io::{Read, Seek, SeekFrom},
+    os::unix::fs::OpenOptionsExt,
+    path::{Path, PathBuf},
+    process::Command,
+    time::{Duration, Instant},
+};
+
+/// How often an idle runner asks for work. A claim is one request, so three Macs asking every
+/// 15 s stay far inside the queue's free daily allowance.
+fn poll() -> Duration {
+    fast(Duration::from_secs(15))
+}
+/// Renewals, well inside the queue's 60 s lease.
+fn renew_every() -> Duration {
+    fast(Duration::from_secs(15))
+}
+/// How often new log output goes to the queue.
+fn log_every() -> Duration {
+    fast(Duration::from_secs(2))
+}
+
+/// A twentieth of the time under scripts/e2e-runner.sh, so it doesn't wait minutes.
+fn fast(d: Duration) -> Duration {
+    if std::env::var_os("LAUNCHBAY_TEST_SHARED_BUILD").is_some() {
+        d / 20
+    } else {
+        d
+    }
+}
+/// What this Mac can do is re-sent this often, and when it starts.
+const CAPS_EVERY: Duration = Duration::from_secs(300);
+
+// ---- this Mac's link to a queue ----
+
+/// `~/.launchbay/queue.json` (mode 0600: it holds the device token, like `~/.launchbay/token`).
+#[derive(Serialize, Deserialize, Clone)]
+pub struct Config {
+    pub url: String,
+    pub name: String,
+    /// "runner" takes jobs; "client" only queues and watches.
+    pub kind: String,
+    pub token: String,
+}
+
+fn config_path(home: &Path) -> PathBuf {
+    home.join("queue.json")
+}
+
+pub fn config(home: &Path) -> Option<Config> {
+    serde_json::from_slice(&fs::read(config_path(home)).ok()?).ok()
+}
+
+fn save_config(home: &Path, c: &Config) -> Result<()> {
+    fs::create_dir_all(home)?;
+    let path = config_path(home);
+    let tmp = path.with_extension("tmp");
+    let _ = fs::remove_file(&tmp);
+    let mut f = fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .open(&tmp)?;
+    std::io::Write::write_all(&mut f, &serde_json::to_vec_pretty(c)?)?;
+    fs::rename(tmp, path)?;
+    Ok(())
+}
+
+/// A queue client: JSON in and out, the queue's own error message on failure.
+pub struct Queue {
+    url: String,
+    token: Option<String>,
+    agent: ureq::Agent,
+}
+
+/// A queue answer that isn't a success: its status, and the queue's message.
+#[derive(Debug)]
+pub struct Refused {
+    pub status: u16,
+    pub message: String,
+}
+
+impl std::fmt::Display for Refused {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "the queue said {}: {}", self.status, self.message)
+    }
+}
+
+impl std::error::Error for Refused {}
+
+impl Queue {
+    pub fn new(url: &str, token: Option<String>) -> Self {
+        Self {
+            url: url.trim_end_matches('/').to_string(),
+            token,
+            agent: ureq::Agent::config_builder()
+                .http_status_as_error(false)
+                .timeout_global(Some(Duration::from_secs(30)))
+                .build()
+                .into(),
+        }
+    }
+
+    /// The queue this Mac joined.
+    pub fn open(home: &Path) -> Result<(Config, Self)> {
+        let c = config(home)
+            .context("this Mac isn't on a queue; `launchbay runner join <url>` first")?;
+        let q = Self::new(&c.url, Some(c.token.clone()));
+        Ok((c, q))
+    }
+
+    /// Status and body; 2xx only counts as success to the callers that check.
+    fn send(&self, method: &str, path: &str, body: Option<Body>) -> Result<(u16, String)> {
+        let url = format!("{}/v1{path}", self.url);
+        let auth = self.token.as_ref().map(|t| format!("Bearer {t}"));
+        macro_rules! with_auth {
+            ($req:expr) => {{
+                let r = $req;
+                match &auth {
+                    Some(a) => r.header("Authorization", a),
+                    None => r,
+                }
+            }};
+        }
+        let res = match (method, body) {
+            ("GET", _) => with_auth!(self.agent.get(&url)).call(),
+            ("DELETE", _) => with_auth!(self.agent.delete(&url)).call(),
+            (m, body) => {
+                let r = match m {
+                    "PUT" => with_auth!(self.agent.put(&url)),
+                    _ => with_auth!(self.agent.post(&url)),
+                };
+                match body {
+                    Some(Body::Json(v)) => r.send_json(v),
+                    Some(Body::Text(t)) => r.content_type("text/plain; charset=utf-8").send(t),
+                    None => r.send_empty(),
+                }
+            }
+        };
+        let mut res = res.with_context(|| format!("can't reach the queue at {}", self.url))?;
+        let status = res.status().as_u16();
+        let text = res.body_mut().read_to_string().unwrap_or_default();
+        Ok((status, text))
+    }
+
+    /// The JSON answer, or the queue's error as a [`Refused`].
+    pub fn json(&self, method: &str, path: &str, body: Option<Value>) -> Result<Value> {
+        let (status, text) = self.send(method, path, body.map(Body::Json))?;
+        if !(200..300).contains(&status) {
+            let message = serde_json::from_str::<Value>(&text)
+                .ok()
+                .and_then(|v| v["error"].as_str().map(String::from))
+                .unwrap_or(text);
+            return Err(Refused { status, message }.into());
+        }
+        Ok(if text.is_empty() {
+            Value::Null
+        } else {
+            serde_json::from_str(&text)?
+        })
+    }
+
+    pub fn text(&self, path: &str) -> Result<(String, Option<String>)> {
+        let url = format!("{}/v1{path}", self.url);
+        let mut r = self.agent.get(&url);
+        if let Some(t) = &self.token {
+            r = r.header("Authorization", &format!("Bearer {t}"));
+        }
+        let mut res = r
+            .call()
+            .with_context(|| format!("can't reach the queue at {}", self.url))?;
+        let next = res
+            .headers()
+            .get("x-next")
+            .and_then(|v| v.to_str().ok())
+            .map(String::from);
+        let status = res.status().as_u16();
+        let text = res.body_mut().read_to_string().unwrap_or_default();
+        if !(200..300).contains(&status) {
+            bail!(Refused {
+                status,
+                message: text
+            });
+        }
+        Ok((text, next))
+    }
+}
+
+enum Body {
+    Json(Value),
+    Text(String),
+}
+
+/// Joins this Mac to a queue: the first device with the setup token, any other by a code that
+/// a joined Mac approves (`launchbay runner approve`), so no token is pasted between machines.
+pub fn join(home: &Path, url: &str, name: &str, kind: &str, setup: Option<&str>) -> Result<Config> {
+    if let Some(c) = config(home) {
+        bail!(
+            "this Mac is already on {} as {}; `launchbay runner leave` first",
+            c.url,
+            c.name
+        );
+    }
+    let token = match setup {
+        Some(s) => {
+            let q = Queue::new(url, Some(s.to_string()));
+            let v = q.json(
+                "POST",
+                "/setup",
+                Some(json!({ "name": name, "kind": kind })),
+            )?;
+            v["token"]
+                .as_str()
+                .context("no token in the queue's answer")?
+                .to_string()
+        }
+        None => {
+            let q = Queue::new(url, None);
+            let v = q.json("POST", "/join", Some(json!({ "name": name, "kind": kind })))?;
+            let code = v["code"]
+                .as_str()
+                .context("no code in the queue's answer")?;
+            let poll = v["poll"]
+                .as_str()
+                .context("no poll id in the queue's answer")?;
+            eprintln!(
+                "On a Mac that's already on this queue, run:\n\n    launchbay runner approve {code}\n\nWaiting (10 minutes)…"
+            );
+            let started = Instant::now();
+            loop {
+                std::thread::sleep(Duration::from_secs(2));
+                let v = q.json("GET", &format!("/join/{poll}"), None)?;
+                if let Some(t) = v["token"].as_str() {
+                    break t.to_string();
+                }
+                if started.elapsed() > Duration::from_secs(600) {
+                    bail!("nobody approved {code} in 10 minutes; run join again");
+                }
+            }
+        }
+    };
+    let c = Config {
+        url: url.trim_end_matches('/').to_string(),
+        name: name.to_string(),
+        kind: kind.to_string(),
+        token,
+    };
+    save_config(home, &c)?;
+    Ok(c)
+}
+
+/// Forgets the queue on this Mac, and revokes its token there when it still can.
+pub fn leave(home: &Path) -> Result<String> {
+    let (c, q) = Queue::open(home)?;
+    if let Err(e) = q.json("DELETE", &format!("/devices/{}", c.name), None) {
+        eprintln!(
+            "note: couldn't revoke {} on the queue ({e:#}); `launchbay runner rm {}` from another Mac",
+            c.name, c.name
+        );
+    }
+    fs::remove_file(config_path(home))?;
+    Ok(c.name)
+}
+
+// ---- apps: the queue's names for them, and this Mac's checkouts ----
+
+/// A git remote without its scheme, user, `.git` or trailing slash, so the SSH and HTTPS
+/// spellings of one repo agree: `git@github.com:a/b.git` and `https://github.com/a/b` are both
+/// `github.com/a/b`.
+pub fn normalize_remote(url: &str) -> String {
+    let mut s = url.trim().to_string();
+    for scheme in ["https://", "http://", "ssh://", "git://"] {
+        if let Some(rest) = s.strip_prefix(scheme) {
+            s = rest.to_string();
+        }
+    }
+    if let Some((user, rest)) = s.split_once('@')
+        && !user.contains('/')
+    {
+        s = rest.to_string();
+    }
+    // scp-style host:path (a port would be all digits, as in host:22/path)
+    if let Some((host, path)) = s.split_once(':')
+        && !host.contains('/')
+        && !path
+            .split('/')
+            .next()
+            .is_some_and(|p| p.chars().all(|c| c.is_ascii_digit()))
+    {
+        s = format!("{host}/{path}");
+    }
+    let s = s.trim_end_matches('/');
+    let s = s.strip_suffix(".git").unwrap_or(s);
+    match s.split_once('/') {
+        Some((host, path)) => format!("{}/{path}", host.to_lowercase()),
+        None => s.to_lowercase(),
+    }
+}
+
+fn git(dir: &Path, args: &[&str]) -> Result<String> {
+    let out = Command::new("git").arg("-C").arg(dir).args(args).output()?;
+    if !out.status.success() {
+        bail!(
+            "git {} failed in {}: {}",
+            args.join(" "),
+            dir.display(),
+            String::from_utf8_lossy(&out.stderr).trim()
+        );
+    }
+    Ok(String::from_utf8_lossy(&out.stdout).trim().to_string())
+}
+
+/// The queue's name for the app in `project`: its repo's origin, plus the subfolder when the app
+/// isn't at the repo's root (`github.com/a/monorepo#apps/mobile`).
+pub fn app_key(project: &Path) -> Result<String> {
+    let root = PathBuf::from(git(project, &["rev-parse", "--show-toplevel"])?);
+    let remote = git(project, &["remote", "get-url", "origin"])
+        .context("a shared build needs the app's repo to have an `origin` remote")?;
+    let project = fs::canonicalize(project)?;
+    let rel = project
+        .strip_prefix(fs::canonicalize(&root)?)
+        .unwrap_or(Path::new(""))
+        .to_string_lossy()
+        .into_owned();
+    let base = normalize_remote(&remote);
+    Ok(if rel.is_empty() {
+        base
+    } else {
+        format!("{base}#{rel}")
+    })
+}
+
+/// `~/.launchbay/runner-apps.json`: app key → this Mac's checkout of it.
+fn apps_path(home: &Path) -> PathBuf {
+    home.join("runner-apps.json")
+}
+
+pub fn apps(home: &Path) -> BTreeMap<String, PathBuf> {
+    fs::read(apps_path(home))
+        .ok()
+        .and_then(|b| serde_json::from_slice(&b).ok())
+        .unwrap_or_default()
+}
+
+fn save_apps(home: &Path, apps: &BTreeMap<String, PathBuf>) -> Result<()> {
+    fs::create_dir_all(home)?;
+    let tmp = apps_path(home).with_extension("tmp");
+    fs::write(&tmp, serde_json::to_vec_pretty(apps)?)?;
+    fs::rename(tmp, apps_path(home))?;
+    Ok(())
+}
+
+pub fn add_app(home: &Path, project: &Path) -> Result<String> {
+    let project = fs::canonicalize(project)?;
+    let key = app_key(&project)?;
+    let mut all = apps(home);
+    all.insert(key.clone(), project);
+    save_apps(home, &all)?;
+    Ok(key)
+}
+
+pub fn remove_app(home: &Path, key_or_path: &str) -> Result<String> {
+    let mut all = apps(home);
+    let key = match all.contains_key(key_or_path) {
+        true => key_or_path.to_string(),
+        false => {
+            let p = fs::canonicalize(key_or_path).ok();
+            all.iter()
+                .find(|(_, v)| Some(*v) == p.as_ref())
+                .map(|(k, _)| k.clone())
+                .with_context(|| format!("no app {key_or_path} on this Mac"))?
+        }
+    };
+    all.remove(&key);
+    save_apps(home, &all)?;
+    Ok(key)
+}
+
+// ---- what this Mac can build ----
+
+/// Why this Mac can't build `project` for `platform`; empty when it can. Each line says what to
+/// do about it. Launchbay diagnoses here and never installs anything.
+pub fn check(home: &Path, project: &Path, platform: &str) -> Vec<String> {
+    let mut missing = Vec::new();
+    if !project.is_dir() {
+        return vec![format!("{} doesn't exist", project.display())];
+    }
+    if git(project, &["remote", "get-url", "origin"]).is_err() {
+        missing.push("its repo has no `origin` remote to fetch commits from".into());
+    }
+    match platform {
+        "ios" => {
+            if Command::new("xcrun")
+                .args(["--find", "xcodebuild"])
+                .output()
+                .map(|o| !o.status.success())
+                .unwrap_or(true)
+            {
+                missing.push("no Xcode (`xcrun --find xcodebuild` fails)".into());
+            }
+            let ids = Command::new("security")
+                .args(["find-identity", "-v", "-p", "codesigning"])
+                .output()
+                .map(|o| String::from_utf8_lossy(&o.stdout).into_owned())
+                .unwrap_or_default();
+            if !ids.contains("Distribution") {
+                missing.push(
+                    "no Apple Distribution certificate in the keychain (`appsign install`)".into(),
+                );
+            }
+        }
+        _ => {
+            let sdk = std::env::var_os("ANDROID_HOME")
+                .or_else(|| std::env::var_os("ANDROID_SDK_ROOT"))
+                .map(PathBuf::from);
+            if !sdk.is_some_and(|s| s.is_dir()) {
+                missing.push("no Android SDK (`ANDROID_HOME` unset or missing)".into());
+            }
+            if !android_keystore(project) {
+                missing.push(
+                    "no upload keystore: credentials.json's android.keystore.keystorePath, or LAUNCHBAY_ANDROID_KEYSTORE, copied from a Mac that has it"
+                        .into(),
+                );
+            }
+        }
+    }
+    let linked = crate::submit::app_json(project, "/expo/extra/eas/projectId").is_some();
+    let has_token = crate::secrets::names(home, project)
+        .map(|n| n.iter().any(|n| n == "EXPO_TOKEN"))
+        .unwrap_or(false);
+    if linked && !has_token && !expo_logged_in() {
+        missing.push(
+            "not logged in to EAS (`eas login`, or `launchbay secret set EXPO_TOKEN`)".into(),
+        );
+    }
+    missing
+}
+
+fn android_keystore(project: &Path) -> bool {
+    // Apps without a credentials.json are signed with the daemon's LAUNCHBAY_ANDROID_KEYSTORE.
+    if std::env::var_os("LAUNCHBAY_ANDROID_KEYSTORE").is_some_and(|k| Path::new(&k).is_file()) {
+        return true;
+    }
+    let Ok(text) = fs::read_to_string(project.join("credentials.json")) else {
+        return false;
+    };
+    let Ok(v) = serde_json::from_str::<Value>(&text) else {
+        return false;
+    };
+    v["android"]["keystore"]["keystorePath"]
+        .as_str()
+        .is_some_and(|p| project.join(p).is_file())
+}
+
+fn expo_logged_in() -> bool {
+    let Some(home) = std::env::var_os("HOME") else {
+        return false;
+    };
+    fs::read_to_string(PathBuf::from(home).join(".expo/state.json"))
+        .ok()
+        .and_then(|t| serde_json::from_str::<Value>(&t).ok())
+        .is_some_and(|v| !v["auth"].is_null())
+}
+
+/// What this Mac tells the queue: `app:<key>:<platform>` for each app and platform it can build,
+/// `upload:<platform>` where it holds store credentials; and its lane limits as slots.
+pub fn capabilities(
+    home: &Path,
+    slots: BTreeMap<String, usize>,
+) -> (Vec<String>, BTreeMap<String, usize>) {
+    let mut caps = Vec::new();
+    for (key, path) in apps(home) {
+        for platform in ["ios", "android"] {
+            if check(home, &path, platform).is_empty() {
+                caps.push(format!("app:{key}:{platform}"));
+            }
+        }
+    }
+    let set = |v: &str| std::env::var(v).is_ok_and(|s| !s.is_empty());
+    if set("LAUNCHBAY_ASC_KEY_ID") && set("LAUNCHBAY_ASC_ISSUER_ID") {
+        caps.push("upload:ios".into());
+    }
+    if set("LAUNCHBAY_PLAY_SERVICE_ACCOUNT") {
+        caps.push("upload:android".into());
+    }
+    (caps, slots)
+}
+
+// ---- queueing a shared build (the CLI side) ----
+
+#[derive(Serialize, Deserialize, Debug, PartialEq)]
+pub struct BuildSpec {
+    pub kind: String,
+    pub app: String,
+    pub git_ref: String,
+    pub commit: String,
+    pub platform: String,
+    pub profile: String,
+    #[serde(default)]
+    pub simulator: bool,
+    #[serde(default)]
+    pub apk: bool,
+    #[serde(default)]
+    pub release: bool,
+    #[serde(default)]
+    pub submit: bool,
+    #[serde(default)]
+    pub notes: Option<String>,
+    #[serde(default)]
+    pub notes_language: Option<String>,
+    #[serde(default)]
+    pub no_launch_test: bool,
+}
+
+/// The commit `git_ref` names, refused unless the remote has it: another Mac can only build what
+/// it can fetch.
+pub fn pushed_commit(project: &Path, git_ref: &str) -> Result<String> {
+    let commit = git(
+        project,
+        &["rev-parse", "--verify", &format!("{git_ref}^{{commit}}")],
+    )
+    .with_context(|| format!("{git_ref:?} isn't a tag, branch or commit here"))?;
+    let _ = git(project, &["fetch", "--quiet", "origin"]);
+    let on_branch = !git(project, &["branch", "-r", "--contains", &commit])?.is_empty();
+    let on_tag = || {
+        git(project, &["ls-remote", "--tags", "origin"])
+            .map(|out| out.lines().any(|l| l.starts_with(&commit)))
+            .unwrap_or(false)
+    };
+    if !on_branch && !on_tag() {
+        bail!(
+            "{git_ref} ({}) isn't on origin yet; push it first, so the Mac that builds it can fetch it",
+            &commit[..12]
+        );
+    }
+    Ok(commit)
+}
+
+/// What a build needs from the Mac that takes it.
+pub fn needs(spec: &BuildSpec) -> Value {
+    let mut caps = vec![format!("app:{}:{}", spec.app, spec.platform)];
+    if spec.submit {
+        caps.push(format!("upload:{}", spec.platform));
+    }
+    json!({ "platform": spec.platform, "caps": caps })
+}
+
+// ---- runner mode, inside the daemon ----
+
+/// Runs while the daemon does, when this Mac is a runner on a queue: tells the queue what it
+/// can build, claims jobs into free lanes, and follows each until the queue has its end.
+pub async fn run(d: S) {
+    let home = d.home().to_path_buf();
+    // A Mac can join while the daemon runs: keep looking, so no restart is needed.
+    let cfg = loop {
+        if let Some(c) = config(&home)
+            && c.kind == "runner"
+        {
+            break c;
+        }
+        tokio::time::sleep(poll()).await;
+    };
+    eprintln!("runner: on {} as {}", cfg.url, cfg.name);
+    // Shared jobs a previous daemon was following.
+    if let Ok(left) = d.with_db(|db| db.unreported_remote()) {
+        for (local, remote, sent) in left {
+            tokio::spawn(follow(d.clone(), cfg.clone(), local, remote, sent));
+        }
+    }
+    let mut caps_at: Option<Instant> = None;
+    loop {
+        if caps_at.is_none_or(|t| t.elapsed() >= CAPS_EVERY) {
+            let (d2, c2) = (d.clone(), cfg.clone());
+            let sent = tokio::task::spawn_blocking(move || report_caps(&d2, &c2)).await;
+            match sent {
+                Ok(Ok(())) => caps_at = Some(Instant::now()),
+                Ok(Err(e)) => eprintln!("runner: couldn't send capabilities: {e:#}"),
+                Err(e) => eprintln!("runner: {e}"),
+            }
+        }
+        let room = ["ios", "android"].iter().any(|l| d.lane_has_room(l));
+        let claimed = if room {
+            let (d2, c2) = (d.clone(), cfg.clone());
+            match tokio::task::spawn_blocking(move || claim(&d2, &c2)).await {
+                Ok(Ok(Some((local, remote)))) => {
+                    tokio::spawn(follow(d.clone(), cfg.clone(), local, remote, 0));
+                    true
+                }
+                Ok(Ok(None)) => false,
+                Ok(Err(e)) => {
+                    eprintln!("runner: {e:#}");
+                    false
+                }
+                Err(e) => {
+                    eprintln!("runner: {e}");
+                    false
+                }
+            }
+        } else {
+            false
+        };
+        // Straight back for another after a claim; otherwise wait.
+        if !claimed {
+            tokio::time::sleep(poll()).await;
+        }
+    }
+}
+
+fn report_caps(d: &S, cfg: &Config) -> Result<()> {
+    let slots: BTreeMap<String, usize> = ["ios", "android"]
+        .iter()
+        .map(|l| (l.to_string(), d.limit(l)))
+        .collect();
+    let (caps, slots) = capabilities(d.home(), slots);
+    Queue::new(&cfg.url, Some(cfg.token.clone())).json(
+        "PUT",
+        "/runner/caps",
+        Some(json!({ "caps": caps, "slots": slots, "version": env!("CARGO_PKG_VERSION") })),
+    )?;
+    Ok(())
+}
+
+/// Takes a job, if the queue has one for this Mac, and queues it locally: (local id, queue id).
+/// A job this Mac can't start is reported failed at once, with why.
+fn claim(d: &S, cfg: &Config) -> Result<Option<(i64, i64)>> {
+    let q = Queue::new(&cfg.url, Some(cfg.token.clone()));
+    let v = q.json("POST", "/runner/claim", None)?;
+    if v.is_null() {
+        return Ok(None);
+    }
+    let remote = v["id"].as_i64().context("a claimed job without an id")?;
+    match start(d, &v["spec"], remote) {
+        Ok(local) => {
+            eprintln!("runner: took queue job {remote} as job {local}");
+            Ok(Some((local, remote)))
+        }
+        Err(e) => {
+            let _ = q.json(
+                "POST",
+                &format!("/runner/jobs/{remote}/finish"),
+                Some(json!({ "status": "failed", "error": format!("{} couldn't start it: {e:#}", cfg.name) })),
+            );
+            Err(e.context(format!("queue job {remote}")))
+        }
+    }
+}
+
+/// The local `run-build` for a shared build: this Mac's checkout, the commit fetched into it.
+fn start(d: &S, spec: &Value, remote: i64) -> Result<i64> {
+    let spec: BuildSpec =
+        serde_json::from_value(spec.clone()).context("a job this Launchbay doesn't understand")?;
+    if spec.kind != "build" {
+        bail!("a {:?} job; this Launchbay only runs builds", spec.kind);
+    }
+    let project = apps(d.home()).remove(&spec.app).with_context(|| {
+        format!(
+            "no checkout of {} on this Mac (`launchbay runner app add`)",
+            spec.app
+        )
+    })?;
+    git(&project, &["fetch", "--quiet", "origin", &spec.commit])
+        .with_context(|| format!("fetching {}", spec.commit))?;
+    let cmd = build_cmd(&spec, &project)?;
+    let job = queue_remote(d, &spec.platform, &cmd, &project.to_string_lossy(), remote)?;
+    Ok(job.id)
+}
+
+fn build_cmd(spec: &BuildSpec, project: &Path) -> Result<Vec<String>> {
+    if let Ok(fake) = std::env::var("LAUNCHBAY_TEST_SHARED_BUILD") {
+        // e2e only: a shell command stands in for the build, with no toolchain needed.
+        return Ok(vec!["sh".into(), "-c".into(), fake]);
+    }
+    let exe = std::env::current_exe()?.to_string_lossy().into_owned();
+    let mut cmd: Vec<String> = vec![exe, "run-build".into()];
+    cmd.extend(["--platform".into(), spec.platform.clone()]);
+    cmd.extend(["--profile".into(), spec.profile.clone()]);
+    cmd.extend(["--project".into(), project.to_string_lossy().into_owned()]);
+    cmd.extend(["--git-ref".into(), spec.commit.clone()]);
+    if spec.simulator {
+        cmd.push("--simulator".into());
+    }
+    if spec.apk {
+        cmd.push("--apk".into());
+    }
+    if spec.release {
+        cmd.push("--release".into());
+    }
+    if spec.submit {
+        cmd.push("--submit".into());
+        if let Some(n) = &spec.notes {
+            cmd.extend(["--notes".into(), n.clone()]);
+            cmd.extend([
+                "--notes-language".into(),
+                spec.notes_language
+                    .clone()
+                    .unwrap_or_else(|| "en-US".into()),
+            ]);
+        }
+        if spec.no_launch_test {
+            cmd.push("--no-launch-test".into());
+        }
+    }
+    Ok(cmd)
+}
+
+/// Follows one shared job: renews its lease, sends its log, stops it when the queue says so, and
+/// reports how it ended. Until the queue has that, a daemon restart picks it up again.
+async fn follow(d: S, cfg: Config, local: i64, remote: i64, mut sent: u64) {
+    let log = d.home().join("logs").join(format!("{local}.log"));
+    let mut renewed = Instant::now() - renew_every();
+    let mut canceled = false;
+    loop {
+        let job = d.job(local);
+        let done = job
+            .as_ref()
+            .is_none_or(|j| !matches!(j.status.as_str(), "queued" | "running"));
+        // Log first, so a finished job's last lines arrive before its end.
+        let (c2, log2) = (cfg.clone(), log.clone());
+        if let Ok(Ok(n)) =
+            tokio::task::spawn_blocking(move || send_log(&c2, remote, &log2, sent)).await
+            && n != sent
+        {
+            sent = n;
+            let _ = d.with_db(|db| db.set_log_sent(local, sent));
+        }
+        if done {
+            let (c2, j2, home) = (cfg.clone(), job.clone(), d.home().to_path_buf());
+            // True once the queue has the end, or has given the job up; else try again shortly.
+            if let Ok(true) =
+                tokio::task::spawn_blocking(move || report_end(&c2, remote, j2.as_ref(), &home))
+                    .await
+            {
+                let _ = d.with_db(|db| db.mark_reported(local));
+                return;
+            }
+        } else if renewed.elapsed() >= renew_every() {
+            let c2 = cfg.clone();
+            match tokio::task::spawn_blocking(move || renew(&c2, remote)).await {
+                Ok(Ok(cancel)) => {
+                    renewed = Instant::now();
+                    if cancel && !canceled {
+                        canceled = true;
+                        eprintln!("runner: queue job {remote} canceled; stopping job {local}");
+                        let _ = cancel_job(&d, local);
+                    }
+                }
+                Ok(Err(Stop)) => {
+                    // The queue gave the job up (its lease ran out, or it was revoked): stop.
+                    eprintln!(
+                        "runner: queue job {remote} isn't ours any more; stopping job {local}"
+                    );
+                    let _ = cancel_job(&d, local);
+                    let _ = d.with_db(|db| db.mark_reported(local));
+                    return;
+                }
+                _ => {} // unreachable for now; the lease covers a short outage
+            }
+        }
+        tokio::time::sleep(log_every()).await;
+    }
+}
+
+/// The queue no longer counts this Mac as running the job (409), or never heard of it.
+struct Stop;
+
+fn refused(e: &anyhow::Error) -> Option<u16> {
+    e.downcast_ref::<Refused>().map(|r| r.status)
+}
+
+fn renew(cfg: &Config, remote: i64) -> Result<bool, Stop> {
+    let q = Queue::new(&cfg.url, Some(cfg.token.clone()));
+    match q.json("POST", &format!("/runner/jobs/{remote}/renew"), None) {
+        Ok(v) => Ok(v["cancel"].as_bool().unwrap_or(false)),
+        Err(e) if matches!(refused(&e), Some(404 | 409)) => Err(Stop),
+        // Network trouble: say "keep going"; a long outage ends with a 409 once reachable.
+        Err(_) => Ok(false),
+    }
+}
+
+/// Sends the log from byte `from` on; returns how far the queue now has it.
+fn send_log(cfg: &Config, remote: i64, log: &Path, from: u64) -> Result<u64> {
+    let mut f = match fs::File::open(log) {
+        Ok(f) => f,
+        Err(_) => return Ok(from),
+    };
+    let len = f.metadata()?.len();
+    if len <= from {
+        return Ok(from);
+    }
+    // At most 256 KB a request; the rest goes on the next pass.
+    let take = (len - from).min(256 * 1024);
+    f.seek(SeekFrom::Start(from))?;
+    let mut buf = vec![0; take as usize];
+    f.read_exact(&mut buf)?;
+    let q = Queue::new(&cfg.url, Some(cfg.token.clone()));
+    let (status, _) = q.send(
+        "POST",
+        &format!("/runner/jobs/{remote}/log"),
+        Some(Body::Text(String::from_utf8_lossy(&buf).into_owned())),
+    )?;
+    if !(200..300).contains(&status) {
+        bail!("the queue refused log for job {remote} ({status})");
+    }
+    Ok(from + take)
+}
+
+/// Whether the queue is done with the job: it took the end, or no longer counts it as ours.
+fn report_end(cfg: &Config, remote: i64, job: Option<&crate::db::Job>, _home: &Path) -> bool {
+    let (status, error, artifact) = match job {
+        Some(j) => (
+            j.status.as_str(),
+            j.error.clone(),
+            j.artifact.as_ref().map(|a| {
+                let p = Path::new(a);
+                json!({
+                    "name": p.file_name().map(|n| n.to_string_lossy().into_owned()),
+                    "size": fs::metadata(p).map(|m| m.len()).ok(),
+                })
+            }),
+        ),
+        None => ("failed", Some("the local job is gone".into()), None),
+    };
+    let mut body = json!({ "status": status, "error": error });
+    if let Some(a) = artifact {
+        body["artifact"] = a;
+    }
+    let q = Queue::new(&cfg.url, Some(cfg.token.clone()));
+    match q.json("POST", &format!("/runner/jobs/{remote}/finish"), Some(body)) {
+        Ok(_) => true,
+        Err(e) if matches!(refused(&e), Some(404 | 409)) => true,
+        Err(e) => {
+            eprintln!("runner: couldn't report queue job {remote}, retrying: {e:#}");
+            false
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn ssh_and_https_spellings_of_a_repo_agree() {
+        for url in [
+            "git@github.com:VincentVella/caliburr.git",
+            "https://github.com/VincentVella/caliburr",
+            "https://user@github.com/VincentVella/caliburr.git/",
+            "ssh://git@GitHub.com/VincentVella/caliburr.git",
+        ] {
+            assert_eq!(
+                normalize_remote(url),
+                "github.com/VincentVella/caliburr",
+                "{url}"
+            );
+        }
+        assert_eq!(
+            normalize_remote("ssh://git@host.example:2222/a/b.git"),
+            "host.example:2222/a/b"
+        );
+    }
+
+    #[test]
+    fn a_build_needs_its_app_and_platform_and_upload_rights_to_submit() {
+        let mut spec = BuildSpec {
+            kind: "build".into(),
+            app: "github.com/a/b".into(),
+            git_ref: "v1".into(),
+            commit: "abc".into(),
+            platform: "ios".into(),
+            profile: "production".into(),
+            simulator: false,
+            apk: false,
+            release: false,
+            submit: false,
+            notes: None,
+            notes_language: None,
+            no_launch_test: false,
+        };
+        assert_eq!(needs(&spec)["caps"], json!(["app:github.com/a/b:ios"]));
+        spec.submit = true;
+        assert_eq!(
+            needs(&spec)["caps"],
+            json!(["app:github.com/a/b:ios", "upload:ios"])
+        );
+        let cmd = build_cmd(&spec, Path::new("/w/b")).unwrap();
+        let s = cmd.join(" ");
+        assert!(s.contains("run-build --platform ios --profile production --project /w/b --git-ref abc --submit"), "{s}");
+    }
+}

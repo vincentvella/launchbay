@@ -129,7 +129,14 @@ impl Db {
                job_id INTEGER,
                created_at INTEGER NOT NULL);
              CREATE INDEX IF NOT EXISTS listings_app ON listings(project, platform, locale, id);
-             CREATE TABLE IF NOT EXISTS hidden_projects(path TEXT PRIMARY KEY);",
+             CREATE TABLE IF NOT EXISTS hidden_projects(path TEXT PRIMARY KEY);
+             -- A local job running a shared queue's job: which one, and how much of its log
+             -- the queue has.
+             CREATE TABLE IF NOT EXISTS remote_jobs(
+               local_id INTEGER PRIMARY KEY,
+               remote_id INTEGER NOT NULL,
+               log_sent INTEGER NOT NULL DEFAULT 0,
+               reported INTEGER NOT NULL DEFAULT 0);",
         )?;
         // Columns added after the first release.
         let has_ccache: bool = c.query_row(
@@ -269,6 +276,52 @@ impl Db {
         self.0.execute(
             "UPDATE jobs SET ccache_hits = ?2, ccache_misses = ?3 WHERE id = ?1",
             params![id, hits, misses],
+        )?;
+        Ok(())
+    }
+
+    /// Jobs on `lane` that are running or waiting to.
+    pub fn active_on(&self, lane: &str) -> Result<usize> {
+        Ok(self.0.query_row(
+            "SELECT COUNT(*) FROM jobs WHERE lane = ?1 AND status IN ('queued', 'running')",
+            [lane],
+            |r| r.get::<_, i64>(0),
+        )? as usize)
+    }
+
+    pub fn add_remote(&self, local_id: i64, remote_id: i64) -> Result<()> {
+        self.0.execute(
+            "INSERT INTO remote_jobs(local_id, remote_id) VALUES(?1, ?2)",
+            params![local_id, remote_id],
+        )?;
+        Ok(())
+    }
+
+    /// (local id, queue id, log bytes sent) of every shared job whose end the queue hasn't heard.
+    pub fn unreported_remote(&self) -> Result<Vec<(i64, i64, u64)>> {
+        let mut s = self
+            .0
+            .prepare("SELECT local_id, remote_id, log_sent FROM remote_jobs WHERE reported = 0")?;
+        let rows = s
+            .query_map([], |r| {
+                Ok((r.get(0)?, r.get(1)?, r.get::<_, i64>(2)? as u64))
+            })?
+            .collect::<rusqlite::Result<_>>()?;
+        Ok(rows)
+    }
+
+    pub fn set_log_sent(&self, local_id: i64, bytes: u64) -> Result<()> {
+        self.0.execute(
+            "UPDATE remote_jobs SET log_sent = ?2 WHERE local_id = ?1",
+            params![local_id, bytes as i64],
+        )?;
+        Ok(())
+    }
+
+    pub fn mark_reported(&self, local_id: i64) -> Result<()> {
+        self.0.execute(
+            "UPDATE remote_jobs SET reported = 1 WHERE local_id = ?1",
+            [local_id],
         )?;
         Ok(())
     }

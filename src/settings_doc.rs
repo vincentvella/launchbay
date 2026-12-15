@@ -5,7 +5,7 @@ use std::{collections::BTreeSet, fs, path::Path};
 /// Files whose `p[..]`, `raw[..]` and `submit[..]` are build or submit profiles.
 const PROFILE_FILES: [&str; 3] = ["build.rs", "submit.rs", "listing.rs"];
 /// Set by the daemon for its own jobs, not by users.
-const INTERNAL_ENV: [&str; 1] = ["LAUNCHBAY_JOB_ID"];
+const INTERNAL_ENV: [&str; 2] = ["LAUNCHBAY_JOB_ID", "LAUNCHBAY_TEST_SHARED_BUILD"];
 
 /// The leaf key of each `p["a"]["b"]`-style read (`b`), skipping the `ios`/`android` tables.
 fn profile_reads(src: &str) -> BTreeSet<String> {

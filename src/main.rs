@@ -5,6 +5,7 @@ mod launch_test;
 mod listing;
 mod procs;
 mod prune;
+mod runner;
 mod screenshots;
 mod secrets;
 mod service;
@@ -50,6 +51,74 @@ enum ServiceAction {
     },
     /// Stop and remove the agent
     Uninstall,
+}
+
+#[derive(Subcommand)]
+enum RunnerAction {
+    /// Put this Mac on a shared queue: as a runner that takes builds, or with --client to only
+    /// queue and watch. A Mac already on the queue approves it with the code this prints
+    Join {
+        /// The queue's URL
+        url: String,
+        /// This Mac's name on the queue (default: its local host name)
+        #[arg(long)]
+        name: Option<String>,
+        /// Only queue and watch builds; take none
+        #[arg(long)]
+        client: bool,
+        /// The queue's setup token: lets in the first Mac, while there are none
+        #[arg(long, env = "LAUNCHBAY_QUEUE_SETUP_TOKEN", hide_env_values = true)]
+        setup_token: Option<String>,
+    },
+    /// Let a joining Mac in, by the code it shows
+    Approve { code: String },
+    /// Take a Mac off the queue (revokes its token)
+    Rm { name: String },
+    /// Take this Mac off its queue
+    Leave,
+    /// For each app this Mac builds for the queue: what it still needs, per platform
+    Check,
+    /// The apps this Mac builds for the queue, each mapped to its checkout here
+    App {
+        #[command(subcommand)]
+        action: AppAction,
+    },
+}
+
+#[derive(Subcommand)]
+enum AppAction {
+    /// Build this app for the queue, from this checkout
+    Add {
+        /// The app's directory (defaults to the current one)
+        #[arg(long)]
+        project: Option<PathBuf>,
+    },
+    /// Stop building an app for the queue (its key, or its directory)
+    Rm { app: String },
+    /// List them
+    Ls,
+}
+
+#[derive(Subcommand)]
+enum QueueAction {
+    /// Shared jobs, newest first
+    Ls {
+        #[arg(long, default_value_t = 30)]
+        limit: usize,
+        #[arg(long)]
+        json: bool,
+    },
+    /// A shared job's log
+    Logs {
+        id: i64,
+        /// Keep printing as it builds
+        #[arg(short, long)]
+        follow: bool,
+    },
+    /// Cancel a shared job
+    Cancel { id: i64 },
+    /// Queue a fresh copy of a finished shared job
+    Retry { id: i64 },
 }
 
 #[derive(Subcommand)]
@@ -162,6 +231,21 @@ enum Cmd {
         #[arg(long, default_value_t = 3)]
         keep: usize,
     },
+    /// Take builds from a shared queue that several Macs dial out to, and manage the Macs on it
+    Runner {
+        #[command(subcommand)]
+        action: RunnerAction,
+    },
+    /// The Macs on this Mac's shared queue: online, version, what each can build, its jobs
+    Runners {
+        #[arg(long)]
+        json: bool,
+    },
+    /// Jobs on the shared queue
+    Queue {
+        #[command(subcommand)]
+        action: QueueAction,
+    },
     /// Build an app when a new release tag appears (the daemon checks every 5 minutes)
     Tags {
         #[command(subcommand)]
@@ -225,6 +309,12 @@ enum Cmd {
         /// Release this tag, branch or commit (from git, not the working tree)
         #[arg(long = "ref")]
         git_ref: Option<String>,
+        /// With a shared queue: build here, not on whichever Mac is free
+        #[arg(long, requires = "git_ref", conflicts_with = "on")]
+        local: bool,
+        /// With a shared queue: wait for this Mac to build it
+        #[arg(long, requires = "git_ref")]
+        on: Option<String>,
     },
     /// Queue an app build: one job per platform, on that platform's lane
     Build {
@@ -260,6 +350,12 @@ enum Cmd {
         /// Build this tag, branch or commit (from git, not the working tree)
         #[arg(long = "ref")]
         git_ref: Option<String>,
+        /// With a shared queue: build here, not on whichever Mac is free
+        #[arg(long, requires = "git_ref", conflicts_with = "on")]
+        local: bool,
+        /// With a shared queue: wait for this Mac to build it
+        #[arg(long, requires = "git_ref")]
+        on: Option<String>,
     },
     /// Queue a store upload: .ipa to App Store Connect / TestFlight, .aab or .apk to Google Play
     Submit {
@@ -428,6 +524,44 @@ fn main() -> Result<()> {
                 }),
             ))
         }
+        Cmd::Runner { action } => runner_cmd(action),
+        Cmd::Runners { json } => {
+            let (_, q) = runner::Queue::open(&home())?;
+            let v = q.json("GET", "/runners", None)?;
+            if json {
+                println!("{}", serde_json::to_string_pretty(&v)?);
+                return Ok(());
+            }
+            for r in v.as_array().into_iter().flatten() {
+                let jobs: Vec<String> = r["jobs"]
+                    .as_array()
+                    .into_iter()
+                    .flatten()
+                    .map(|j| j.to_string())
+                    .collect();
+                println!(
+                    "{:<16} {:<8} {:<8} slots {}  {}",
+                    r["name"].as_str().unwrap_or(""),
+                    if r["online"].as_bool() == Some(true) {
+                        "online"
+                    } else {
+                        "offline"
+                    },
+                    r["version"].as_str().unwrap_or("-"),
+                    r["slots"],
+                    if jobs.is_empty() {
+                        "idle".to_string()
+                    } else {
+                        format!("running {}", jobs.join(", "))
+                    },
+                );
+                for c in r["caps"].as_array().into_iter().flatten() {
+                    println!("    {}", c.as_str().unwrap_or(""));
+                }
+            }
+            Ok(())
+        }
+        Cmd::Queue { action } => queue_cmd(action),
         Cmd::Tags { action } => {
             let here = |p: Option<PathBuf>| -> Result<String> {
                 let p = fs::canonicalize(p.map_or_else(std::env::current_dir, Ok)?)?;
@@ -530,8 +664,32 @@ fn main() -> Result<()> {
             no_launch_test,
             at,
             git_ref,
+            local,
+            on,
         } => {
             let project = fs::canonicalize(project.unwrap_or(std::env::current_dir()?))?;
+            if let Some(r) = git_ref
+                .as_deref()
+                .filter(|_| !local && runner::config(&home()).is_some())
+            {
+                return queue_shared(
+                    &project,
+                    r,
+                    &platform,
+                    &profile,
+                    SharedOpts {
+                        apk,
+                        simulator,
+                        release: false,
+                        submit,
+                        notes,
+                        notes_language,
+                        no_launch_test,
+                        on,
+                        at,
+                    },
+                );
+            }
             let body = serde_json::json!({
                 "platform": platform, "profile": profile, "project": project,
                 "simulator": simulator, "apk": apk, "submit": submit, "at": at,
@@ -555,8 +713,32 @@ fn main() -> Result<()> {
             no_launch_test,
             at,
             git_ref,
+            local,
+            on,
         } => {
             let project = fs::canonicalize(project.unwrap_or(std::env::current_dir()?))?;
+            if let Some(r) = git_ref
+                .as_deref()
+                .filter(|_| !local && runner::config(&home()).is_some())
+            {
+                return queue_shared(
+                    &project,
+                    r,
+                    &platform,
+                    &profile,
+                    SharedOpts {
+                        apk,
+                        simulator: false,
+                        release: true,
+                        submit,
+                        notes,
+                        notes_language,
+                        no_launch_test,
+                        on,
+                        at,
+                    },
+                );
+            }
             let body = serde_json::json!({
                 "platform": platform, "profile": profile, "project": project,
                 "apk": apk, "submit": submit, "at": at, "release": true,
@@ -897,6 +1079,247 @@ fn api(port: u16, method: &str, path: &str, body: Option<serde_json::Value>) -> 
         bail!("{status}: {text}");
     }
     Ok(text)
+}
+
+struct SharedOpts {
+    apk: bool,
+    simulator: bool,
+    release: bool,
+    submit: bool,
+    notes: Option<String>,
+    notes_language: String,
+    no_launch_test: bool,
+    on: Option<String>,
+    at: Option<String>,
+}
+
+/// A build of a pushed ref, queued on the shared queue for whichever capable Mac is free.
+fn queue_shared(
+    project: &Path,
+    git_ref: &str,
+    platform: &str,
+    profile: &str,
+    o: SharedOpts,
+) -> Result<()> {
+    if o.at.is_some() {
+        bail!("--at is for this Mac's queue; add --local");
+    }
+    let (_, q) = runner::Queue::open(&home())?;
+    let app = runner::app_key(project)?;
+    let commit = runner::pushed_commit(project, git_ref)?;
+    let platforms: &[&str] = match platform {
+        "all" => &["ios", "android"],
+        "ios" => &["ios"],
+        _ => &["android"],
+    };
+    for p in platforms {
+        let spec = runner::BuildSpec {
+            kind: "build".into(),
+            app: app.clone(),
+            git_ref: git_ref.into(),
+            commit: commit.clone(),
+            platform: p.to_string(),
+            profile: profile.into(),
+            simulator: o.simulator && *p == "ios",
+            apk: o.apk && *p == "android",
+            release: o.release,
+            submit: o.submit,
+            notes: o.notes.clone(),
+            notes_language: Some(o.notes_language.clone()),
+            no_launch_test: o.no_launch_test,
+        };
+        let body = serde_json::json!({ "spec": spec, "needs": runner::needs(&spec), "pin": o.on });
+        let j = q.json("POST", "/jobs", Some(body))?;
+        println!(
+            "queued shared job {} (build {p} at {git_ref}{})",
+            j["id"],
+            o.on.as_deref()
+                .map(|m| format!(", on {m}"))
+                .unwrap_or_default()
+        );
+    }
+    Ok(())
+}
+
+fn runner_cmd(action: RunnerAction) -> Result<()> {
+    let home = home();
+    match action {
+        RunnerAction::Join {
+            url,
+            name,
+            client,
+            setup_token,
+        } => {
+            let name = match name {
+                Some(n) => n,
+                None => {
+                    let out = std::process::Command::new("scutil")
+                        .args(["--get", "LocalHostName"])
+                        .output()?;
+                    String::from_utf8_lossy(&out.stdout)
+                        .trim()
+                        .to_lowercase()
+                        .chars()
+                        .map(|c| if c.is_ascii_alphanumeric() { c } else { '-' })
+                        .collect()
+                }
+            };
+            let kind = if client { "client" } else { "runner" };
+            let c = runner::join(&home, &url, &name, kind, setup_token.as_deref())?;
+            println!("on {} as {} ({})", c.url, c.name, c.kind);
+            if kind == "runner" {
+                println!(
+                    "Next: `launchbay runner app add` in each app's checkout this Mac should build, then `launchbay runner check`."
+                );
+            }
+            Ok(())
+        }
+        RunnerAction::Approve { code } => {
+            let (_, q) = runner::Queue::open(&home)?;
+            let v = q.json(
+                "POST",
+                "/approve",
+                Some(serde_json::json!({ "code": code })),
+            )?;
+            println!(
+                "{} is on the queue ({})",
+                v["name"].as_str().unwrap_or("?"),
+                v["kind"].as_str().unwrap_or("?")
+            );
+            Ok(())
+        }
+        RunnerAction::Rm { name } => {
+            let (_, q) = runner::Queue::open(&home)?;
+            q.json("DELETE", &format!("/devices/{name}"), None)?;
+            println!("{name} is off the queue");
+            Ok(())
+        }
+        RunnerAction::Leave => {
+            println!("{} left the queue", runner::leave(&home)?);
+            Ok(())
+        }
+        RunnerAction::Check => {
+            let apps = runner::apps(&home);
+            if apps.is_empty() {
+                println!("no apps yet: `launchbay runner app add` in each app's checkout");
+            }
+            for (key, path) in apps {
+                println!("{key}  ({})", path.display());
+                for platform in ["ios", "android"] {
+                    let missing = runner::check(&home, &path, platform);
+                    if missing.is_empty() {
+                        println!("  {platform}: ready");
+                    } else {
+                        println!("  {platform}: not yet");
+                        for m in missing {
+                            println!("    - {m}");
+                        }
+                    }
+                }
+            }
+            let (caps, _) = runner::capabilities(&home, Default::default());
+            for p in ["ios", "android"] {
+                if !caps.iter().any(|c| c == &format!("upload:{p}")) {
+                    println!(
+                        "uploads ({p}): no store credentials in this shell (see the Submit docs)"
+                    );
+                }
+            }
+            Ok(())
+        }
+        RunnerAction::App { action } => match action {
+            AppAction::Add { project } => {
+                let project = project.unwrap_or(std::env::current_dir()?);
+                let key = runner::add_app(&home, &project)?;
+                println!(
+                    "this Mac builds {key} for the queue, from {}",
+                    fs::canonicalize(&project)?.display()
+                );
+                Ok(())
+            }
+            AppAction::Rm { app } => {
+                println!(
+                    "this Mac no longer builds {} for the queue",
+                    runner::remove_app(&home, &app)?
+                );
+                Ok(())
+            }
+            AppAction::Ls => {
+                for (k, p) in runner::apps(&home) {
+                    println!("{k}  {}", p.display());
+                }
+                Ok(())
+            }
+        },
+    }
+}
+
+fn queue_cmd(action: QueueAction) -> Result<()> {
+    let (_, q) = runner::Queue::open(&home())?;
+    match action {
+        QueueAction::Ls { limit, json } => {
+            let v = q.json("GET", &format!("/jobs?limit={limit}"), None)?;
+            if json {
+                println!("{}", serde_json::to_string_pretty(&v)?);
+                return Ok(());
+            }
+            println!(
+                "{:>5}  {:<9} {:<10} {:<14} JOB",
+                "ID", "PLATFORM", "STATUS", "MAC"
+            );
+            for j in v.as_array().into_iter().flatten() {
+                let spec = &j["spec"];
+                let mut status = j["status"].as_str().unwrap_or("").to_string();
+                if let Some(e) = j["error"].as_str() {
+                    status = format!("{status} ({e})");
+                }
+                println!(
+                    "{:>5}  {:<9} {:<10} {:<14} {} at {}{}",
+                    j["id"],
+                    j["needs"]["platform"].as_str().unwrap_or(""),
+                    status,
+                    j["runner"].as_str().unwrap_or("-"),
+                    spec["app"].as_str().unwrap_or("?"),
+                    spec["git_ref"].as_str().unwrap_or("?"),
+                    j["pin"]
+                        .as_str()
+                        .map(|p| format!(" [on {p}]"))
+                        .unwrap_or_default(),
+                );
+            }
+            Ok(())
+        }
+        QueueAction::Logs { id, follow } => {
+            let mut after = String::from("0");
+            loop {
+                let (text, next) = q.text(&format!("/jobs/{id}/log?after={after}"))?;
+                print!("{text}");
+                if let Some(n) = next {
+                    after = n;
+                }
+                if !follow {
+                    return Ok(());
+                }
+                let j = q.json("GET", &format!("/jobs/{id}"), None)?;
+                if !matches!(j["status"].as_str(), Some("queued" | "running")) {
+                    let (rest, _) = q.text(&format!("/jobs/{id}/log?after={after}"))?;
+                    print!("{rest}");
+                    return Ok(());
+                }
+                std::thread::sleep(std::time::Duration::from_secs(2));
+            }
+        }
+        QueueAction::Cancel { id } => {
+            let j = q.json("POST", &format!("/jobs/{id}/cancel"), None)?;
+            println!("shared job {id}: {}", j["status"].as_str().unwrap_or("?"));
+            Ok(())
+        }
+        QueueAction::Retry { id } => {
+            let j = q.json("POST", &format!("/jobs/{id}/retry"), None)?;
+            println!("queued shared job {} (a retry of {id})", j["id"]);
+            Ok(())
+        }
+    }
 }
 
 fn print_jobs(jobs: &Vec<Job>) {

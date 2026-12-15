@@ -69,6 +69,13 @@ See [Builds](/docs/builds#release-tags).
 | `--status S` | Android: release status, such as `draft`. |
 | `--profile`, `--project`, `--at` | As for submit. |
 
+## Runners
+
+`launchbay runner join|approve|rm|leave|check`, `launchbay runner app add|rm|ls`, `launchbay
+runners`, and `launchbay queue ls|logs|cancel|retry` put Macs on a shared queue and follow its
+jobs. On a queue, `build` and `release` with `--ref` go to it; `--local` keeps one here, `--on MAC`
+waits for that Mac. See [Runners](/docs/runners).
+
 ## Store screenshots
 
 `launchbay screenshots [--platform ios|android|all] [--locale en-US] [--project DIR] [--at T]`.

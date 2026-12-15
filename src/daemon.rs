@@ -49,7 +49,7 @@ impl Daemon {
         }
     }
 }
-type S = Arc<Daemon>;
+pub(crate) type S = Arc<Daemon>;
 type ApiResult<T> = Result<T, (StatusCode, String)>;
 
 pub fn now() -> i64 {
@@ -101,6 +101,7 @@ pub async fn run(
     }
     tokio::spawn(scheduler(d.clone()));
     tokio::spawn(tag_loop(d.clone()));
+    tokio::spawn(crate::runner::run(d.clone()));
     if let Some(policy) = d.prune {
         tokio::spawn(prune_loop(d.clone(), policy));
     }
@@ -482,6 +483,56 @@ async fn add(State(d): State<S>, Json(j): Json<NewJob>) -> ApiResult<Json<Job>> 
         &j.cwd,
         j.scheduled_at,
     )?))
+}
+
+// ---- for runner mode (crate::runner), which runs a shared queue's jobs as local ones ----
+
+impl Daemon {
+    pub(crate) fn home(&self) -> &FsPath {
+        &self.home
+    }
+
+    pub(crate) fn limit(&self, lane: &str) -> usize {
+        self.limits.get(lane).copied().unwrap_or(self.default_limit)
+    }
+
+    /// Whether a job put on `lane` now would start at once rather than wait its turn.
+    pub(crate) fn lane_has_room(&self, lane: &str) -> bool {
+        let active = self
+            .db
+            .lock()
+            .unwrap()
+            .active_on(lane)
+            .unwrap_or(usize::MAX);
+        active < self.limit(lane)
+    }
+
+    pub(crate) fn job(&self, id: i64) -> Option<Job> {
+        self.db.lock().unwrap().get(id).ok().flatten()
+    }
+
+    pub(crate) fn with_db<T>(&self, f: impl FnOnce(&Db) -> Result<T>) -> Result<T> {
+        f(&self.db.lock().unwrap())
+    }
+}
+
+/// Queues a local job for a claimed shared one, linked to it so a restart can pick it up again.
+pub(crate) fn queue_remote(
+    d: &S,
+    lane: &str,
+    cmd: &[String],
+    cwd: &str,
+    remote_id: i64,
+) -> Result<Job> {
+    let job = {
+        let db = d.db.lock().unwrap();
+        let job = db.insert(lane, cmd, cwd, None, now())?;
+        db.add_remote(job.id, remote_id)?;
+        job
+    };
+    let _ = d.events.send(job.clone());
+    d.wake.notify_one();
+    Ok(job)
 }
 
 /// Queues a job, tells /events subscribers and wakes the scheduler.
@@ -1107,6 +1158,12 @@ async fn show(State(d): State<S>, Path(id): Path<i64>) -> ApiResult<Json<Job>> {
 }
 
 async fn cancel(State(d): State<S>, Path(id): Path<i64>) -> ApiResult<Json<Job>> {
+    cancel_job(&d, id)?;
+    Ok(Json(find(&d, id)?))
+}
+
+/// Cancels a queued job, or stops a running one (SIGTERM, then SIGKILL after 10s).
+pub(crate) fn cancel_job(d: &S, id: i64) -> ApiResult<()> {
     {
         let db = d.db.lock().unwrap();
         let queued = db.cancel_queued(id, now()).map_err(ise)?;
@@ -1135,7 +1192,7 @@ async fn cancel(State(d): State<S>, Path(id): Path<i64>) -> ApiResult<Json<Job>>
         }
         d.emit(&db, id);
     }
-    Ok(Json(find(&d, id)?))
+    Ok(())
 }
 
 async fn retry(State(d): State<S>, Path(id): Path<i64>) -> ApiResult<Json<Job>> {

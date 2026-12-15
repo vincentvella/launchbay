@@ -1,0 +1,59 @@
+---
+title: Runners
+description: Several Macs taking builds from one shared queue, with no connection into any of them.
+---
+
+```bash
+launchbay runner join https://queue.example.workers.dev --setup-token …   # the first Mac
+launchbay runner join https://queue.example.workers.dev                    # every other Mac: prints a code
+launchbay runner approve MWGK-3JJ3                                         # on a Mac already joined
+launchbay runner app add                       # in each app's checkout this Mac should build
+launchbay runner check                         # what each app still needs on this Mac
+launchbay runners                              # every Mac: online, version, what it can build
+launchbay build --platform all --ref v1.3.0    # queued for whichever capable Mac is free
+launchbay build --platform ios --ref v1.3.0 --on mini
+launchbay queue ls
+launchbay queue logs 12 -f
+```
+
+Runners are optional. Without a queue, Launchbay works on one Mac as it always has.
+
+## How it works
+
+A shared queue (`queue/` in the repo: a Cloudflare Worker and one Durable Object, on the Workers
+Free plan) holds jobs, which Mac is running each, and their logs. Every Mac's daemon dials out to
+it; nothing ever connects in to a Mac, so there is no tunnel or open port. The queue never holds
+signing certificates, keystores, store credentials or secrets: each Mac keeps its own.
+
+A build of a git ref (`--ref`) goes to the queue whenever this Mac is on one; `--local` builds it
+here instead, and a build of the working tree always stays here. The ref must be pushed, since the
+Mac that builds it fetches the commit from `origin` into its own checkout and builds it the way
+`--ref` always has, without touching the working tree.
+
+Each runner tells the queue, every 5 minutes and at start:
+
+- `app:<repo>:<platform>` for each app it builds (`launchbay runner app add`) and each platform
+  `runner check` finds ready: for iOS, Xcode and an Apple Distribution certificate; for Android,
+  the SDK and an upload keystore; for an EAS-linked app, an EAS login or an `EXPO_TOKEN` secret.
+- `upload:ios`, `upload:android` when it holds store credentials.
+- Its lane limits, as how many builds of each platform it takes at once.
+
+A job goes to the first free Mac that has everything it needs (`--submit` adds the upload rights
+for its platform), or waits for the Mac it's pinned to with `--on`. A Mac holds a job under a
+60-second lease that it renews while building; if it sleeps or goes away, the lease runs out and
+the job fails with "mini stopped answering" (the Mac's name). `launchbay queue retry` puts it back.
+
+The building Mac runs the job as an ordinary local job, so it shows in that Mac's `launchbay ls`
+and app too, and its log streams to the queue as it prints. With `--submit`, that Mac runs the
+launch test and the upload itself.
+
+## Setting up a Mac
+
+1. The toolchain, signing and secrets each app needs, as for building on one Mac (see
+   [Builds](/docs/builds) and [Settings](/docs/settings)), plus store credentials if it uploads.
+2. `launchbay runner join <url>`, and approve its code from a Mac that's already on the queue.
+3. `launchbay runner app add` in each app's checkout, then `launchbay runner check` until every
+   platform this Mac should build reads "ready".
+
+A Mac that only queues and watches joins with `--client`. `launchbay runner rm <name>` takes a Mac
+off the queue from anywhere; `launchbay runner leave` takes this one off.
