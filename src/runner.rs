@@ -822,11 +822,40 @@ fn start(d: &S, spec: &Value, remote: i64) -> Result<i64> {
                 spec.app
             )
         })?;
-    git(&project, &["fetch", "--quiet", "origin", &spec.commit])
-        .with_context(|| format!("fetching {}", spec.commit))?;
+    on_origin(&project, &spec.commit)?;
     let cmd = build_cmd(&spec, &project)?;
     let job = queue_remote(d, &spec.platform, &cmd, &project.to_string_lossy(), remote)?;
     Ok(job.id)
+}
+
+/// Refuses a commit unless one of origin's own branches or tags contains it. It never fetches a
+/// commit by its id: GitHub serves commits from forks through the original repo's URL, so a job
+/// naming a fork's commit would otherwise build (and could ship) code you never pushed. Fetching
+/// origin's refs and checking them means only what's on your repo is built.
+fn on_origin(project: &Path, commit: &str) -> Result<()> {
+    if commit.len() != 40 || !commit.chars().all(|c| c.is_ascii_hexdigit()) {
+        bail!("{commit:?} isn't a full commit id");
+    }
+    git(project, &["fetch", "--quiet", "--tags", "origin"]).context("fetching origin")?;
+    let refs = git(
+        project,
+        &[
+            "for-each-ref",
+            "--contains",
+            commit,
+            "--format=%(refname)",
+            "refs/remotes/origin",
+            "refs/tags",
+        ],
+    )
+    .unwrap_or_default(); // an unknown commit errors: the same as no ref containing it
+    if refs
+        .lines()
+        .any(|r| !r.is_empty() && r != "refs/remotes/origin/HEAD")
+    {
+        return Ok(());
+    }
+    bail!("{commit} isn't on any of origin's branches or tags, so this Mac won't build it")
 }
 
 fn build_cmd(spec: &BuildSpec, project: &Path) -> Result<Vec<String>> {
@@ -1021,6 +1050,64 @@ mod tests {
             normalize_remote("ssh://git@host.example:2222/a/b.git"),
             "host.example:2222/a/b"
         );
+    }
+
+    fn sh(dir: &Path, args: &[&str]) -> String {
+        let out = Command::new("git")
+            .args(args)
+            .current_dir(dir)
+            .env("GIT_AUTHOR_NAME", "t")
+            .env("GIT_AUTHOR_EMAIL", "t@example.com")
+            .env("GIT_COMMITTER_NAME", "t")
+            .env("GIT_COMMITTER_EMAIL", "t@example.com")
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success(),
+            "git {args:?}: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        String::from_utf8_lossy(&out.stdout).trim().to_string()
+    }
+
+    #[test]
+    fn only_commits_on_origins_branches_or_tags_are_built() {
+        use crate::submit::tests::tempdir::Dir;
+        let (origin, fork, mine, theirs) = (Dir::new(), Dir::new(), Dir::new(), Dir::new());
+        sh(&origin.0, &["init", "-q", "--bare", "-b", "main"]);
+        let o = origin.0.to_string_lossy().into_owned();
+        sh(&mine.0, &["clone", "-q", &o, "."]);
+        sh(&mine.0, &["commit", "-q", "--allow-empty", "-m", "one"]);
+        sh(&mine.0, &["push", "-q", "origin", "HEAD:main"]);
+        let pushed = sh(&mine.0, &["rev-parse", "HEAD"]);
+
+        // A runner's checkout: a clone of origin.
+        sh(&theirs.0, &["clone", "-q", &o, "."]);
+        assert!(on_origin(&theirs.0, &pushed).is_ok());
+
+        // A fork's commit, present in the runner's object store (as a fetch by id would leave it)
+        // but on none of origin's refs: refused.
+        sh(&fork.0, &["clone", "-q", &o, "."]);
+        sh(&fork.0, &["commit", "-q", "--allow-empty", "-m", "evil"]);
+        let evil = sh(&fork.0, &["rev-parse", "HEAD"]);
+        let f = fork.0.to_string_lossy().into_owned();
+        sh(&theirs.0, &["fetch", "-q", &f, "HEAD"]);
+        let err = on_origin(&theirs.0, &evil).unwrap_err().to_string();
+        assert!(
+            err.contains("isn't on any of origin's branches or tags"),
+            "{err}"
+        );
+
+        // Pushed as a tag: built.
+        sh(&mine.0, &["commit", "-q", "--allow-empty", "-m", "two"]);
+        let tagged = sh(&mine.0, &["rev-parse", "HEAD"]);
+        sh(&mine.0, &["tag", "v1.0.0"]);
+        sh(&mine.0, &["push", "-q", "origin", "v1.0.0"]);
+        assert!(on_origin(&theirs.0, &tagged).is_ok());
+
+        // Not a full commit id: refused before anything runs.
+        assert!(on_origin(&theirs.0, "HEAD").is_err());
+        assert!(on_origin(&theirs.0, "--upload-pack=x").is_err());
     }
 
     #[test]
