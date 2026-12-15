@@ -810,7 +810,7 @@ fn start(d: &S, spec: &Value, remote: i64) -> Result<i64> {
         )
     })?;
     git(&project, &["fetch", "--quiet", "origin", &spec.commit])
-        .with_context(|| format!("fetching {}", &spec.commit))?;
+        .with_context(|| format!("fetching {}", spec.commit))?;
     let cmd = build_cmd(&spec, &project)?;
     let job = queue_remote(d, &spec.platform, &cmd, &project.to_string_lossy(), remote)?;
     Ok(job.id)
