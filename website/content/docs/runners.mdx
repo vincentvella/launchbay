@@ -41,7 +41,7 @@ Each runner tells the queue, every 5 minutes and at start:
 A job goes to the first free Mac that has everything it needs (`--submit` adds the upload rights
 for its platform), or waits for the Mac it's pinned to with `--on`. A Mac holds a job under a
 60-second lease that it renews while building; if it sleeps or goes away, the lease runs out and
-the job fails with "<mac> stopped answering". `launchbay queue retry` puts it back.
+the job fails with "mini stopped answering" (the Mac's name). `launchbay queue retry` puts it back.
 
 The building Mac runs the job as an ordinary local job, so it shows in that Mac's `launchbay ls`
 and app too, and its log streams to the queue as it prints. With `--submit`, that Mac runs the
