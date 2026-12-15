@@ -71,9 +71,10 @@ See [Builds](/docs/builds#release-tags).
 
 ## Runners
 
-`launchbay runner join|approve|rm|leave|check`, `launchbay runner app add|rm|ls`, `launchbay
+`launchbay runner setup|join|approve|rm|leave|check`, `launchbay runner app add|rm|ls`, `launchbay
 runners`, and `launchbay queue ls|logs|cancel|retry` put Macs on a shared queue and follow its
-jobs. On a queue, `build` and `release` with `--ref` go to it; `--local` keeps one here, `--on MAC`
+jobs; `launchbay app export|import` move an app's signing files, secrets and store credentials
+to another Mac as one encrypted file. On a queue, `build` and `release` with `--ref` go to it; `--local` keeps one here, `--on MAC`
 waits for that Mac. See [Runners](/docs/runners).
 
 ## Store screenshots

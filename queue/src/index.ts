@@ -172,6 +172,7 @@ export class Queue extends DurableObject<Env> {
           error TEXT, artifact TEXT, created INTEGER NOT NULL, started INTEGER, finished INTEGER,
           retry_of INTEGER);
         CREATE INDEX IF NOT EXISTS jobs_status ON jobs (status, id);
+        CREATE TABLE IF NOT EXISTS apps (key TEXT PRIMARY KEY, added INTEGER NOT NULL);
         CREATE TABLE IF NOT EXISTS logs (
           job_id INTEGER NOT NULL, seq INTEGER NOT NULL, text TEXT NOT NULL,
           PRIMARY KEY (job_id, seq));
@@ -214,6 +215,9 @@ export class Queue extends DurableObject<Env> {
 
     const me = await this.authenticate(req);
     if (m === 'POST' && a === 'approve' && !b) return this.approve(req);
+    if (m === 'GET' && a === 'joins' && !b) return this.pendingJoins();
+    if (m === 'GET' && a === 'apps' && !b) return this.apps();
+    if (m === 'PUT' && a === 'apps' && !b) return this.addApps(req);
     if (m === 'GET' && a === 'runners' && !b) return this.runners();
     if (m === 'DELETE' && a === 'devices' && b && !c) return this.revoke(b);
     if (a === 'jobs') {
@@ -328,6 +332,30 @@ export class Queue extends DurableObject<Env> {
     if (!j.token) return Response.json({ status: 'pending' });
     this.ctx.storage.sql.exec('DELETE FROM joins WHERE poll = ?', poll);
     return Response.json({ status: 'approved', name: j.name, kind: j.kind, token: j.token });
+  }
+
+  /** Macs waiting to be let in, with the code each shows, so a joined Mac can approve the one it expects. */
+  private pendingJoins(): Response {
+    return Response.json(
+      this.sql<{ name: string; kind: string; code: string; expires: number }>(
+        'SELECT name, kind, code, expires FROM joins WHERE token IS NULL AND expires > ? ORDER BY expires',
+        Date.now(),
+      ),
+    );
+  }
+
+  /** Apps some Mac on the queue builds or queues (git remote + subfolder), so a new Mac can find its checkouts. */
+  private apps(): Response {
+    return Response.json(this.sql<{ key: string }>('SELECT key FROM apps ORDER BY key').map((r) => r.key));
+  }
+
+  private async addApps(req: Request): Promise<Response> {
+    const b = await body<{ keys?: unknown }>(req);
+    const keys = stringList(b.keys, 'keys');
+    for (const k of keys) {
+      this.ctx.storage.sql.exec('INSERT OR IGNORE INTO apps (key, added) VALUES (?, ?)', k, Date.now());
+    }
+    return this.apps();
   }
 
   private async approve(req: Request): Promise<Response> {

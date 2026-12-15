@@ -238,7 +238,9 @@ pub fn join(home: &Path, url: &str, name: &str, kind: &str, setup: Option<&str>)
                 .as_str()
                 .context("no poll id in the queue's answer")?;
             eprintln!(
-                "On a Mac that's already on this queue, run:\n\n    launchbay runner approve {code}\n\nWaiting (10 minutes)…"
+                "Approve this Mac on one that's already on the queue: Launchbay there shows a\n\
+                 notification and an Approve button. Check it shows {code}. Or run there:\n\n    \
+                 launchbay runner approve {code}\n\nWaiting (10 minutes)…"
             );
             let started = Instant::now();
             loop {
@@ -274,6 +276,50 @@ pub fn leave(home: &Path) -> Result<String> {
     }
     fs::remove_file(config_path(home))?;
     Ok(c.name)
+}
+
+/// Lets a waiting Mac in by the code it shows.
+pub fn approve(home: &Path, code: &str) -> Result<Value> {
+    let (_, q) = Queue::open(home)?;
+    q.json("POST", "/approve", Some(json!({ "code": code })))
+}
+
+/// Re-reads the Macs waiting to join, for the app's banner.
+pub async fn refresh_joins(d: &S) -> Vec<Value> {
+    let home = d.home().to_path_buf();
+    let got = tokio::task::spawn_blocking(move || -> Result<Value> {
+        let (_, q) = Queue::open(&home)?;
+        q.json("GET", "/joins", None)
+    })
+    .await;
+    let list = match got {
+        Ok(Ok(Value::Array(a))) => a,
+        _ => return Vec::new(),
+    };
+    d.set_joins(Value::Array(list.clone()));
+    list
+}
+
+/// While this Mac is on a queue, notices Macs asking to join it: a notification for each new one,
+/// and the list for the app, which approves with a click. Runs on runners and clients alike.
+pub async fn watch_joins(d: S) {
+    let mut seen = std::collections::HashSet::new();
+    loop {
+        if config(d.home()).is_some() {
+            for j in refresh_joins(&d).await {
+                let (Some(name), Some(code)) = (j["name"].as_str(), j["code"].as_str()) else {
+                    continue;
+                };
+                if seen.insert(code.to_string()) && d.notifies() {
+                    let _ = crate::daemon::notify_text(
+                        &format!("{name} wants to join your build queue"),
+                        &format!("If it shows {code}, approve it in Launchbay"),
+                    );
+                }
+            }
+        }
+        tokio::time::sleep(poll()).await;
+    }
 }
 
 // ---- apps: the queue's names for them, and this Mac's checkouts ----
@@ -388,6 +434,97 @@ pub fn remove_app(home: &Path, key_or_path: &str) -> Result<String> {
     all.remove(&key);
     save_apps(home, &all)?;
     Ok(key)
+}
+
+/// Tells the queue about apps (their keys), so a Mac that joins later can find its checkouts.
+pub fn register_apps(home: &Path, projects: &[PathBuf]) -> Result<Vec<String>> {
+    let (_, q) = Queue::open(home)?;
+    let mut keys: Vec<String> = projects.iter().filter_map(|p| app_key(p).ok()).collect();
+    keys.sort();
+    keys.dedup();
+    if keys.is_empty() {
+        return Ok(keys);
+    }
+    q.json("PUT", "/apps", Some(json!({ "keys": keys })))?;
+    Ok(keys)
+}
+
+/// The folders `runner setup` looks in for checkouts: the usual project homes that exist.
+pub fn search_dirs() -> Vec<PathBuf> {
+    let Some(home) = std::env::var_os("HOME").map(PathBuf::from) else {
+        return Vec::new();
+    };
+    [
+        "Workspace",
+        "Developer",
+        "Projects",
+        "code",
+        "src",
+        "dev",
+        "Documents/GitHub",
+    ]
+    .iter()
+    .map(|d| home.join(d))
+    .filter(|d| d.is_dir())
+    .collect()
+}
+
+/// Git checkouts up to three folders down, skipping hidden folders and dependency trees.
+fn repos_under(dir: &Path, depth: usize, out: &mut Vec<PathBuf>) {
+    if dir.join(".git").exists() {
+        out.push(dir.to_path_buf());
+        return;
+    }
+    if depth == 0 {
+        return;
+    }
+    let Ok(entries) = fs::read_dir(dir) else {
+        return;
+    };
+    for e in entries.flatten() {
+        let name = e.file_name().to_string_lossy().into_owned();
+        if name.starts_with('.')
+            || matches!(
+                name.as_str(),
+                "node_modules" | "Pods" | "build" | "target" | "Library"
+            )
+        {
+            continue;
+        }
+        if e.file_type().is_ok_and(|t| t.is_dir()) {
+            repos_under(&e.path(), depth - 1, out);
+        }
+    }
+}
+
+/// Checkouts on this Mac of the apps in `keys`: key → the app's folder.
+pub fn find_checkouts(dirs: &[PathBuf], keys: &[String]) -> BTreeMap<String, PathBuf> {
+    let mut repos = Vec::new();
+    for d in dirs {
+        repos_under(d, 3, &mut repos);
+    }
+    let mut found = BTreeMap::new();
+    for repo in repos {
+        let Ok(remote) = git(&repo, &["remote", "get-url", "origin"]) else {
+            continue;
+        };
+        let base = normalize_remote(&remote);
+        for key in keys {
+            let (k_base, sub) = key.split_once('#').unwrap_or((key.as_str(), ""));
+            let dir = repo.join(sub);
+            if k_base == base && dir.is_dir() {
+                found.entry(key.clone()).or_insert(dir);
+            }
+        }
+    }
+    found
+}
+
+/// A clone command for an app this Mac has no checkout of.
+pub fn clone_hint(key: &str) -> String {
+    let base = key.split('#').next().unwrap_or(key);
+    let name = base.rsplit('/').next().unwrap_or("app");
+    format!("git clone https://{base}.git ~/Workspace/{name}")
 }
 
 // ---- what this Mac can build ----

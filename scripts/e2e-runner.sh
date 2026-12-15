@@ -33,7 +33,9 @@ git init -q --bare -b main "$T/origin.git"
 git init -q --bare -b main "$T/other.git"
 git clone -q "$T/origin.git" "$T/src" 2>/dev/null
 (cd "$T/src" && git -c user.name=t -c user.email=t@example.com commit -q --allow-empty -m one && git push -q origin HEAD:main)
-for h in a b; do git clone -q "$T/origin.git" "$T/app-$h"; done
+git clone -q "$T/origin.git" "$T/app-a"
+# mac-b's checkout sits where `runner setup` looks: a Workspace folder in its home.
+mkdir -p "$T/user-b/Workspace" && git clone -q "$T/origin.git" "$T/user-b/Workspace/app-b"
 # A second app no Mac builds.
 git clone -q "$T/other.git" "$T/other" 2>/dev/null
 (cd "$T/other" && git -c user.name=t -c user.email=t@example.com commit -q --allow-empty -m one && git push -q origin HEAD:main)
@@ -49,16 +51,21 @@ port() { eval "echo \$PORT_$1"; }
 lb() { local h=$1; shift; LAUNCHBAY_HOME=$T/$h LAUNCHBAY_PORT=$(port "$h") "$BIN" "$@"; }
 
 lb a runner join "$Q" --name mac-a --setup-token e2e-setup >/dev/null
-lb b runner join "$Q" --name mac-b 2>"$T/join-b.log" >/dev/null &
-JOIN=$!
+(cd "$T/app-a" && lb a runner app add >/dev/null)
+# mac-b sets itself up in one command: join, then find its checkout of the app mac-a builds.
+HOME=$T/user-b lb b runner setup "$Q" --name mac-b 2>"$T/join-b.log" >"$T/setup-b.log" &
+SETUP=$!
 for _ in $(seq 50); do grep -q "runner approve" "$T/join-b.log" 2>/dev/null && break; sleep 0.1; done
 CODE=$(grep -oE "approve [A-Z0-9]{4}-[A-Z0-9]{4}" "$T/join-b.log" | awk '{print $2}')
+# What the app's banner shows: the waiting Mac and its code.
+curl -s -H "authorization: Bearer $(jq -r .token "$T/a/queue.json")" "$Q/v1/joins" | jq -e --arg c "$CODE" '.[] | select(.name == "mac-b" and .code == $c)' >/dev/null \
+  || fail "mac-b isn't listed as waiting with its code"
 lb a runner approve "$CODE" >/dev/null
-wait $JOIN || fail "mac-b did not join"
-ok "the first Mac joins with the setup token, the second by a code the first approves"
+wait $SETUP || { cat "$T/setup-b.log"; fail "mac-b's setup failed"; }
+grep -q "found .*/user-b/Workspace/app-b" "$T/setup-b.log" || { cat "$T/setup-b.log"; fail "setup didn't find mac-b's checkout"; }
+ok "the first Mac joins with the setup token; the second sets itself up in one command, found its checkout, and was approved by its code"
 
 for h in a b; do
-  (cd "$T/app-$h" && lb $h runner app add >/dev/null)
   LAUNCHBAY_HOME=$T/$h LAUNCHBAY_PORT=$(port "$h") "$BIN" daemon --no-notify --limit android=1 >>"$T/$h/daemon.log" 2>&1 &
 done
 for _ in $(seq 100); do

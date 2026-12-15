@@ -40,6 +40,8 @@ pub struct Daemon {
     wake: Notify,
     /// Every job change, for /events subscribers.
     events: broadcast::Sender<Job>,
+    /// Macs waiting to join this Mac's shared queue, as the queue last listed them.
+    joins: Mutex<Value>,
 }
 
 impl Daemon {
@@ -94,6 +96,7 @@ pub async fn run(
         port,
         wake: Notify::new(),
         events: broadcast::channel(256).0,
+        joins: Mutex::new(Value::Array(Vec::new())),
     });
     for (id, pid) in adopted {
         eprintln!("job {id}: still running from the previous daemon (pid {pid}); watching it");
@@ -102,6 +105,7 @@ pub async fn run(
     tokio::spawn(scheduler(d.clone()));
     tokio::spawn(tag_loop(d.clone()));
     tokio::spawn(crate::runner::run(d.clone()));
+    tokio::spawn(crate::runner::watch_joins(d.clone()));
     if let Some(policy) = d.prune {
         tokio::spawn(prune_loop(d.clone(), policy));
     }
@@ -131,6 +135,8 @@ pub async fn run(
         .route("/blobs/{hash}", get(blob))
         .route("/icon", get(icon))
         .route("/prune", post(prune_handler))
+        .route("/queue/joins", get(queue_joins))
+        .route("/queue/approve", post(queue_approve))
         .layer(middleware::from_fn_with_state(d.clone(), auth))
         .with_state(d.clone());
     eprintln!(
@@ -148,7 +154,12 @@ fn notify(j: &Job) {
         .map(|f| f.to_string_lossy().into_owned())
         .unwrap_or_default();
     let title = format!("{project}: job {} {}", j.id, j.status);
-    let body = crate::display_cmd(&j.cmd);
+    if let Err(e) = notify_text(&title, &crate::display_cmd(&j.cmd)) {
+        eprintln!("job {}: notification failed: {e}", j.id);
+    }
+}
+
+pub(crate) fn notify_text(title: &str, body: &str) -> std::io::Result<()> {
     // Text goes in as argv, never spliced into the script, so job text can't inject AppleScript.
     let spawned = std::process::Command::new("osascript")
         .args([
@@ -159,15 +170,14 @@ fn notify(j: &Job) {
             "-e",
             "end run",
         ])
-        .args([&title, &body])
+        .args([title, body])
         .stdout(Stdio::null())
         .stderr(Stdio::null())
-        .spawn();
-    match spawned {
-        // Reap it off the runtime so it doesn't linger as a zombie.
-        Ok(mut c) => drop(std::thread::spawn(move || c.wait())),
-        Err(e) => eprintln!("job {}: notification failed: {e}", j.id),
-    }
+        .spawn()?;
+    // Reap it off the runtime so it doesn't linger as a zombie.
+    let mut c = spawned;
+    drop(std::thread::spawn(move || c.wait()));
+    Ok(())
 }
 
 /// Jobs left `running` by the previous daemon. Each runs under its own `launchbay supervise`,
@@ -487,6 +497,27 @@ async fn add(State(d): State<S>, Json(j): Json<NewJob>) -> ApiResult<Json<Job>> 
 
 // ---- for runner mode (crate::runner), which runs a shared queue's jobs as local ones ----
 
+/// Macs asking to join this Mac's shared queue, each with the code it shows.
+async fn queue_joins(State(d): State<S>) -> Json<Value> {
+    Json(d.joins.lock().unwrap().clone())
+}
+
+#[derive(Deserialize)]
+struct Approve {
+    code: String,
+}
+
+/// Lets a Mac in, from the app's banner: the code the joining Mac shows.
+async fn queue_approve(State(d): State<S>, Json(a): Json<Approve>) -> ApiResult<Json<Value>> {
+    let home = d.home.clone();
+    let v = tokio::task::spawn_blocking(move || crate::runner::approve(&home, &a.code))
+        .await
+        .map_err(ise)?
+        .map_err(|e| bad(format!("{e:#}")))?;
+    crate::runner::refresh_joins(&d).await;
+    Ok(Json(v))
+}
+
 impl Daemon {
     pub(crate) fn home(&self) -> &FsPath {
         &self.home
@@ -505,6 +536,14 @@ impl Daemon {
             .active_on(lane)
             .unwrap_or(usize::MAX);
         active < self.limit(lane)
+    }
+
+    pub(crate) fn set_joins(&self, joins: Value) {
+        *self.joins.lock().unwrap() = joins;
+    }
+
+    pub(crate) fn notifies(&self) -> bool {
+        self.notify
     }
 
     pub(crate) fn job(&self, id: i64) -> Option<Job> {

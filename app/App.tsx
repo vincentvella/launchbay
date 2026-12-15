@@ -10,6 +10,7 @@ import { Button } from './src/components/Button';
 import { HistoryView } from './src/components/HistoryView';
 import { JobDetail } from './src/components/JobDetail';
 import { JobList } from './src/components/JobList';
+import { JoinRequests } from './src/components/JoinRequests';
 import { ListingsView } from './src/components/ListingsView';
 import { NewBuildForm } from './src/components/NewBuildForm';
 import type { Connection } from './src/useDaemon';
@@ -140,6 +141,7 @@ export default function App() {
           />
         </View>
       </View>
+      {connection === 'live' && token && <JoinRequests token={token} />}
       {showForm && token && <NewBuildForm onQueued={onQueued} token={token} />}
       {connection === 'down' && !jobs.length ? (
         <DaemonDown />

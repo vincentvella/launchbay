@@ -14,6 +14,7 @@ mod settings_doc;
 mod submit;
 mod supervise;
 mod tags;
+mod transfer;
 
 use anyhow::{Context, Result, bail};
 use chrono::{DateTime, Local, NaiveDateTime, NaiveTime, TimeZone};
@@ -70,6 +71,18 @@ enum RunnerAction {
         #[arg(long, env = "LAUNCHBAY_QUEUE_SETUP_TOKEN", hide_env_values = true)]
         setup_token: Option<String>,
     },
+    /// Everything a new Mac needs to take builds, in one go: joins the queue (approve it on a Mac
+    /// already on it), finds its checkouts of the queue's apps, and lists what's left to do
+    Setup {
+        /// The queue's URL
+        url: String,
+        /// This Mac's name on the queue (default: its local host name)
+        #[arg(long)]
+        name: Option<String>,
+        /// The queue's setup token: lets in the first Mac, while there are none
+        #[arg(long, env = "LAUNCHBAY_QUEUE_SETUP_TOKEN", hide_env_values = true)]
+        setup_token: Option<String>,
+    },
     /// Let a joining Mac in, by the code it shows
     Approve { code: String },
     /// Take a Mac off the queue (revokes its token)
@@ -82,6 +95,34 @@ enum RunnerAction {
     App {
         #[command(subcommand)]
         action: AppAction,
+    },
+}
+
+#[derive(Subcommand)]
+enum TransferAction {
+    /// Write this app's signing files, secrets and store credentials to one encrypted file, to
+    /// AirDrop to another Mac (never through the queue). Shows the passphrase that opens it
+    Export {
+        /// The app's directory (defaults to the current one)
+        #[arg(long)]
+        project: Option<PathBuf>,
+        /// Where to write it (default: the Desktop, as <app>.launchbay)
+        #[arg(long, short)]
+        out: Option<PathBuf>,
+        /// Leave out the App Store Connect and Google Play credentials
+        #[arg(long)]
+        no_store_keys: bool,
+    },
+    /// Put an exported app file in place on this Mac: asks for its passphrase, finds the app's
+    /// checkout, and sets up its files, secrets and store credentials
+    Import {
+        file: PathBuf,
+        /// The app's checkout here (default: found by the app's git remote)
+        #[arg(long)]
+        project: Option<PathBuf>,
+        /// Replace files here that differ from the imported ones
+        #[arg(long)]
+        force: bool,
     },
 }
 
@@ -230,6 +271,11 @@ enum Cmd {
         /// Newest successful builds to keep per project and platform, however old
         #[arg(long, default_value_t = 3)]
         keep: usize,
+    },
+    /// An app's signing files, secrets and store credentials, as one encrypted file for another Mac
+    App {
+        #[command(subcommand)]
+        action: TransferAction,
     },
     /// Take builds from a shared queue that several Macs dial out to, and manage the Macs on it
     Runner {
@@ -495,6 +541,8 @@ enum Cmd {
 }
 
 fn main() -> Result<()> {
+    // Settings an `app import` brought, before anything reads the environment (clap included).
+    transfer::load_env_file(&home());
     let cli = Cli::parse();
     let port = cli.port;
     match cli.cmd {
@@ -525,6 +573,7 @@ fn main() -> Result<()> {
             ))
         }
         Cmd::Runner { action } => runner_cmd(action),
+        Cmd::App { action } => transfer_cmd(action),
         Cmd::Runners { json } => {
             let (_, q) = runner::Queue::open(&home())?;
             let v = q.json("GET", "/runners", None)?;
@@ -1107,6 +1156,7 @@ fn queue_shared(
     let (_, q) = runner::Queue::open(&home())?;
     let app = runner::app_key(project)?;
     let commit = runner::pushed_commit(project, git_ref)?;
+    let _ = runner::register_apps(&home(), &[project.to_path_buf()]);
     let platforms: &[&str] = match platform {
         "all" => &["ios", "android"],
         "ios" => &["ios"],
@@ -1152,21 +1202,12 @@ fn runner_cmd(action: RunnerAction) -> Result<()> {
         } => {
             let name = match name {
                 Some(n) => n,
-                None => {
-                    let out = std::process::Command::new("scutil")
-                        .args(["--get", "LocalHostName"])
-                        .output()?;
-                    String::from_utf8_lossy(&out.stdout)
-                        .trim()
-                        .to_lowercase()
-                        .chars()
-                        .map(|c| if c.is_ascii_alphanumeric() { c } else { '-' })
-                        .collect()
-                }
+                None => default_name()?,
             };
             let kind = if client { "client" } else { "runner" };
             let c = runner::join(&home, &url, &name, kind, setup_token.as_deref())?;
             println!("on {} as {} ({})", c.url, c.name, c.kind);
+            register_local_apps(&home);
             if kind == "runner" {
                 println!(
                     "Next: `launchbay runner app add` in each app's checkout this Mac should build, then `launchbay runner check`."
@@ -1174,6 +1215,11 @@ fn runner_cmd(action: RunnerAction) -> Result<()> {
             }
             Ok(())
         }
+        RunnerAction::Setup {
+            url,
+            name,
+            setup_token,
+        } => runner_setup(&home, &url, name, setup_token),
         RunnerAction::Approve { code } => {
             let (_, q) = runner::Queue::open(&home)?;
             let v = q.json(
@@ -1231,6 +1277,9 @@ fn runner_cmd(action: RunnerAction) -> Result<()> {
             AppAction::Add { project } => {
                 let project = project.unwrap_or(std::env::current_dir()?);
                 let key = runner::add_app(&home, &project)?;
+                if let Err(e) = runner::register_apps(&home, std::slice::from_ref(&project)) {
+                    eprintln!("note: couldn't tell the queue about it: {e:#}");
+                }
                 println!(
                     "this Mac builds {key} for the queue, from {}",
                     fs::canonicalize(&project)?.display()
@@ -1252,6 +1301,234 @@ fn runner_cmd(action: RunnerAction) -> Result<()> {
             }
         },
     }
+}
+
+fn transfer_cmd(action: TransferAction) -> Result<()> {
+    let home = home();
+    match action {
+        TransferAction::Export {
+            project,
+            out,
+            no_store_keys,
+        } => {
+            let project = fs::canonicalize(project.unwrap_or(std::env::current_dir()?))?;
+            // What the daemon runs with, then this shell over it.
+            let mut env = service::installed_env();
+            env.extend(std::env::vars().filter(|(k, _)| k.starts_with("LAUNCHBAY_")));
+            let bundle = transfer::collect(&home, &project, !no_store_keys, &env)?;
+            let name = project
+                .file_name()
+                .map(|n| n.to_string_lossy().into_owned())
+                .unwrap_or_else(|| "app".into());
+            let out = match out {
+                Some(o) => o,
+                None => PathBuf::from(std::env::var("HOME")?)
+                    .join("Desktop")
+                    .join(format!("{name}.launchbay")),
+            };
+            let pass = transfer::passphrase()?;
+            fs::write(&out, transfer::seal(&bundle, &pass)?)?;
+            println!("wrote {}", out.display());
+            println!(
+                "  {} files, {} secrets{}",
+                bundle.files.len(),
+                bundle.secrets.len(),
+                if bundle.store.is_some() {
+                    ", store credentials"
+                } else {
+                    ""
+                }
+            );
+            println!(
+                "\nPassphrase (shown once, not saved; read it off this screen on the other Mac):\n\n    {pass}\n"
+            );
+            println!(
+                "AirDrop the file, then on the other Mac: launchbay app import ~/Downloads/{name}.launchbay"
+            );
+            Ok(())
+        }
+        TransferAction::Import {
+            file,
+            project,
+            force,
+        } => {
+            let data = fs::read(&file).with_context(|| format!("{}", file.display()))?;
+            let pass = secrets::read_hidden("passphrase")?;
+            let bundle = transfer::open(&data, &pass)?;
+            let project = match project {
+                Some(p) => fs::canonicalize(p)?,
+                None => runner::apps(&home)
+                    .remove(&bundle.app)
+                    .or_else(|| {
+                        runner::find_checkouts(
+                            &runner::search_dirs(),
+                            std::slice::from_ref(&bundle.app),
+                        )
+                        .remove(&bundle.app)
+                    })
+                    .with_context(|| {
+                        format!(
+                            "no checkout of {} on this Mac; clone it ({}) or pass --project",
+                            bundle.app,
+                            runner::clone_hint(&bundle.app)
+                        )
+                    })?,
+            };
+            let user_home = PathBuf::from(std::env::var("HOME")?);
+            let done = transfer::install(&home, &user_home, &project, &bundle, force)?;
+            println!("{} → {}", bundle.app, project.display());
+            for f in &done.files {
+                println!("  file    {f}");
+            }
+            for s in &done.secrets {
+                println!("  secret  {s}");
+            }
+            for s in &done.store {
+                println!("  store   {s}");
+            }
+            if runner::config(&home).is_some_and(|c| c.kind == "runner") {
+                runner::add_app(&home, &project)?;
+            }
+            if !done.store.is_empty() {
+                match service::restart() {
+                    Ok(true) => println!("restarted Launchbay's daemon, so it uploads with them"),
+                    _ => println!(
+                        "start Launchbay's daemon (`launchbay service install`) to upload with them"
+                    ),
+                }
+            }
+            Ok(())
+        }
+    }
+}
+
+fn default_name() -> Result<String> {
+    let out = std::process::Command::new("scutil")
+        .args(["--get", "LocalHostName"])
+        .output()?;
+    let name: String = String::from_utf8_lossy(&out.stdout)
+        .trim()
+        .to_lowercase()
+        .chars()
+        .map(|c| if c.is_ascii_alphanumeric() { c } else { '-' })
+        .collect();
+    Ok(if name.is_empty() { "mac".into() } else { name })
+}
+
+fn daemon_port() -> u16 {
+    std::env::var("LAUNCHBAY_PORT")
+        .ok()
+        .and_then(|p| p.parse().ok())
+        .unwrap_or(7717)
+}
+
+/// Tells the queue about the apps this Mac's daemon has built, so other Macs can find theirs.
+fn register_local_apps(home: &Path) {
+    let projects: Vec<PathBuf> = api(daemon_port(), "GET", "/projects", None)
+        .ok()
+        .and_then(|t| serde_json::from_str::<Vec<String>>(&t).ok())
+        .unwrap_or_default()
+        .into_iter()
+        .map(PathBuf::from)
+        .chain(runner::apps(home).into_values())
+        .collect();
+    if let Err(e) = runner::register_apps(home, &projects) {
+        eprintln!("note: couldn't tell the queue about this Mac's apps: {e:#}");
+    }
+}
+
+/// Everything a new Mac needs to take builds: on the queue, its checkouts found, and a list of
+/// what's left, each with what to do. Safe to run again after each fix.
+fn runner_setup(
+    home: &Path,
+    url: &str,
+    name: Option<String>,
+    setup_token: Option<String>,
+) -> Result<()> {
+    match runner::config(home) {
+        Some(c) if c.url == url.trim_end_matches('/') => println!("✓ on {} as {}", c.url, c.name),
+        Some(c) => bail!(
+            "this Mac is on another queue ({}); `launchbay runner leave` first",
+            c.url
+        ),
+        None => {
+            let name = match name {
+                Some(n) => n,
+                None => default_name()?,
+            };
+            let c = runner::join(home, url, &name, "runner", setup_token.as_deref())?;
+            println!("✓ on {} as {}", c.url, c.name);
+        }
+    }
+    register_local_apps(home);
+
+    let (_, q) = runner::Queue::open(home)?;
+    let keys: Vec<String> = serde_json::from_value(q.json("GET", "/apps", None)?)?;
+    let mine = runner::apps(home);
+    let found = runner::find_checkouts(&runner::search_dirs(), &keys);
+    let mut todo: Vec<String> = Vec::new();
+    for key in &keys {
+        if let Some(p) = mine.get(key) {
+            println!("✓ {key}: {}", p.display());
+        } else if let Some(p) = found.get(key) {
+            runner::add_app(home, p)?;
+            println!("✓ {key}: found {}", p.display());
+        } else {
+            todo.push(format!(
+                "{key}: no checkout here. Clone it, then run setup again:\n      {}",
+                runner::clone_hint(key)
+            ));
+        }
+    }
+    if keys.is_empty() {
+        println!(
+            "  The queue knows no apps yet: queue a build from another Mac, or `launchbay runner app add` here."
+        );
+    }
+
+    for (key, path) in runner::apps(home) {
+        let mut ready = true;
+        for platform in ["ios", "android"] {
+            let missing = runner::check(home, &path, platform);
+            if missing.is_empty() {
+                println!("✓ {key} on {platform}: ready");
+            } else {
+                ready = false;
+                for m in missing {
+                    todo.push(format!("{key} on {platform}: {m}"));
+                }
+            }
+        }
+        if !ready {
+            todo.push(format!(
+                "{key}: signing files and secrets from a Mac that has them: `launchbay app export` there, \
+                 AirDrop the file, `launchbay app import <file>` here"
+            ));
+        }
+    }
+    let (caps, _) = runner::capabilities(home, Default::default());
+    for (p, store) in [("ios", "App Store Connect"), ("android", "Google Play")] {
+        if !caps.iter().any(|c| c == &format!("upload:{p}")) {
+            todo.push(format!(
+                "uploads to {store}: no store credentials on this Mac (they come with `launchbay app import`)"
+            ));
+        }
+    }
+    if api(daemon_port(), "GET", "/jobs?limit=1", None).is_err() {
+        todo.push("Launchbay's daemon isn't running here: `launchbay service install`".into());
+    }
+    if todo.is_empty() {
+        println!("\nThis Mac is ready: it takes builds from the queue now.");
+    } else {
+        println!("\nLeft to do:");
+        for t in &todo {
+            println!("  - {t}");
+        }
+        println!(
+            "\nRun `launchbay runner setup {url}` again after each; it picks up where it left off."
+        );
+    }
+    Ok(())
 }
 
 fn queue_cmd(action: QueueAction) -> Result<()> {
