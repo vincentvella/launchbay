@@ -88,6 +88,18 @@ pub fn restart() -> Result<bool> {
     Ok(ok)
 }
 
+/// The program the installed service runs, if one is installed.
+pub fn program() -> Option<PathBuf> {
+    let out = Command::new("/usr/libexec/PlistBuddy")
+        .args(["-c", "Print :ProgramArguments:0"])
+        .arg(plist_path().ok()?)
+        .output()
+        .ok()?;
+    out.status
+        .success()
+        .then(|| PathBuf::from(String::from_utf8_lossy(&out.stdout).trim()))
+}
+
 fn plist_path() -> Result<PathBuf> {
     let home = std::env::var("HOME").context("HOME is not set")?;
     Ok(PathBuf::from(home).join(format!("Library/LaunchAgents/{LABEL}.plist")))

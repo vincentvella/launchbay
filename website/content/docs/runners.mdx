@@ -51,23 +51,35 @@ A build Mac runs **Launchbay Runner**, a small app that sets the Mac up and then
 doing: the build it's running with its log, what's next in the queue for it, its recent builds,
 and a switch to pause it. Nothing on it needs the terminal.
 
-The toolchain is the part only you can do: Xcode, and Android Studio with its SDK and an emulator
-(an x86_64 image on an Intel Mac). Then:
+The toolchain is the part only you can do: Xcode, Android Studio with its SDK and an emulator (an
+x86_64 image on an Intel Mac), and [Homebrew](https://brew.sh). Then:
 
 1. **Open Launchbay Runner** and press **Set up**: Launchbay's background service, which takes the
    builds, starts at login.
-2. **Join your build queue.** Paste the queue's address, which Launchbay on your laptop shows under
-   **Build Macs**, and press Join. The Runner shows a code; your laptop's Launchbay shows a banner
-   with the same code and an **Approve** button.
-3. **The checklist** shows what this Mac has and lacks for each app the queue knows, and finds
-   your checkouts of them in `~/Workspace`, `~/Developer`, `~/Projects`, `~/code`, `~/src`, `~/dev`
-   and `~/Documents/GitHub`. An app it can't find has a **Clone** button.
-4. **Signing keys and secrets:** on the laptop, **Build Macs**, **Export** next to the app writes
-   one encrypted file to the Desktop and shows its passphrase once. AirDrop it, drop it on the
-   Runner's window (or **Choose file…**), and type the passphrase. It carries the files
-   `credentials.json` names (the Android keystore), `credentials.json` itself, the app's secrets
-   (a secret that's a file, like `GOOGLE_SERVICES_FILE`, travels as the file), and the App Store
-   Connect and Google Play credentials, so this Mac uploads what it builds.
+2. **Install build tools** on the checklist installs bun, node, CocoaPods and the GitHub CLI with
+   Homebrew.
+3. **Sign in to GitHub.** The Runner shows a one-time code and opens github.com/login/device;
+   enter it and approve. From then on, every app on the queue that belongs to your GitHub account
+   (or one of its organizations) is set up on this Mac by itself: a checkout found in
+   `~/Workspace`, `~/Developer`, `~/Projects`, `~/code`, `~/src`, `~/dev` or `~/Documents/GitHub`
+   is used, and otherwise the app is cloned into `~/Workspace`, private repos included. Other
+   repos on the queue's list are only offered, with a **Clone** button: any Mac on the queue can
+   add to that list, so it's never trusted on its own.
+4. **Join your build queue.** Paste the queue's address, which Launchbay on your laptop shows under
+   **Build Macs**, and press Join. The Runner shows a code; your laptop's Launchbay shows a card
+   with the same code, your apps with checkboxes (none ticked), and **Approve**.
+5. **Tick the apps this Mac builds** and approve. Each ticked app's signing keys, secrets and store
+   credentials go to this Mac encrypted for it alone (a key pair it made when it joined); the
+   queue only ever carries ciphertext, and deletes it once collected or after 10 minutes. macOS on
+   the laptop asks once to allow exporting the iOS distribution certificate.
+
+Launchbay Runner keeps itself up to date: every six hours it looks for a newer release, and
+between builds downloads it, checks it's signed by the same Developer ID team and notarized, swaps
+it in and restarts (`launchbay update` does it now).
+
+For a Mac approved without an app's keys: on the laptop, **Build Macs**, **Export** next to the
+app writes one encrypted file and shows its passphrase once; drop it on the Runner's window (or
+**Choose file…**) and type the passphrase.
 
 Launchbay Runner is built from `runner/` in the repo (`bun run package`). The Intel build, for
 Intel Mac minis, comes from the **Launchbay Runner (Intel)** workflow on GitHub Actions;

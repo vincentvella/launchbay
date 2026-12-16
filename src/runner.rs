@@ -429,6 +429,69 @@ fn receive_parcels(home: &Path, cfg: &Config) -> Result<Received> {
     Ok(got)
 }
 
+// ---- your own apps, set up by themselves once this Mac is signed in to GitHub ----
+
+/// Why an app of yours couldn't be set up here, by key, for the runner app; cleared when it is.
+static CLONE_ERRORS: std::sync::Mutex<BTreeMap<String, String>> =
+    std::sync::Mutex::new(BTreeMap::new());
+/// Set when sync_apps adds an app, so the runner loop tells the queue at once.
+static CAPS_STALE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+const SYNC_EVERY: Duration = Duration::from_secs(120);
+
+/// Sets up the queue's apps that belong to the GitHub account this Mac is signed in as (or one of
+/// its organizations): a checkout found on this Mac is used, otherwise the app is cloned with the
+/// sign-in. The queue's list alone is never trusted: any Mac on the queue can add to it, so other
+/// repos stay suggestions for the person to take up.
+pub fn sync_apps(home: &Path) -> Result<bool> {
+    let Some(who) = crate::github::who() else {
+        return Ok(false);
+    };
+    let (_, q) = Queue::open(home)?;
+    let keys: Vec<String> = serde_json::from_value::<Vec<String>>(q.json("GET", "/apps", None)?)?
+        .iter()
+        .map(|k| normalize_key(k))
+        .collect();
+    let mine = apps(home);
+    let wanted: Vec<String> = keys
+        .into_iter()
+        .filter(|k| !mine.contains_key(k) && crate::github::owns(&who, k))
+        .collect();
+    let found = find_checkouts(&search_dirs(), &wanted);
+    let mut added = false;
+    for key in wanted {
+        let done = match found.get(&key) {
+            Some(path) => add_app(home, path).map(|_| path.clone()),
+            None => clone_app(home, &key),
+        };
+        let mut errors = CLONE_ERRORS.lock().unwrap_or_else(|e| e.into_inner());
+        match done {
+            Ok(path) => {
+                eprintln!("runner: set up {key} in {}", path.display());
+                errors.remove(&key);
+                added = true;
+            }
+            Err(e) => {
+                eprintln!("runner: couldn't set up {key}: {e:#}");
+                errors.insert(key, format!("{e:#}"));
+            }
+        }
+    }
+    if added {
+        CAPS_STALE.store(true, std::sync::atomic::Ordering::Relaxed);
+    }
+    Ok(added)
+}
+
+async fn sync_loop(home: PathBuf) {
+    loop {
+        let h = home.clone();
+        if let Ok(Err(e)) = tokio::task::spawn_blocking(move || sync_apps(&h)).await {
+            eprintln!("runner: couldn't check the queue's apps: {e:#}");
+        }
+        tokio::time::sleep(SYNC_EVERY).await;
+    }
+}
+
 // ---- for the runner app: a Mac set up and watched without the terminal ----
 
 /// A join the runner app started: `{status: "waiting", code, name, url}`, or `{status: "failed",
@@ -518,9 +581,22 @@ pub fn readiness(home: &Path) -> Result<Value> {
         let mine = apps(home);
         let wanted: Vec<String> = keys.into_iter().filter(|k| !mine.contains_key(k)).collect();
         let found = find_checkouts(&search_dirs(), &wanted);
+        let who = crate::github::who();
+        let errors = CLONE_ERRORS
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone();
         for key in wanted {
-            // Suggested, never adopted: the person decides.
-            missing.push(json!({ "key": key, "clone": clone_hint(&key), "path": found.get(&key) }));
+            // Your own account's apps are set up by sync_apps; anything else on the list is only
+            // a suggestion, since any Mac on the queue can add to it.
+            let auto = who.as_ref().is_some_and(|w| crate::github::owns(w, &key));
+            missing.push(json!({
+                "key": key,
+                "clone": clone_hint(&key),
+                "path": found.get(&key),
+                "auto": auto,
+                "error": errors.get(&key),
+            }));
         }
     }
     let apps: Vec<Value> = apps(home)
@@ -556,7 +632,13 @@ pub fn readiness(home: &Path) -> Result<Value> {
             "ios": caps.iter().any(|c| c == "upload:ios"),
             "android": caps.iter().any(|c| c == "upload:android"),
         },
+        "github": {
+            "gh": crate::github::gh().is_some(),
+            "login": crate::github::who().map(|w| w.login),
+            "signing_in": crate::github::login_state(),
+        },
         "tools": {
+            "gh": which("gh").is_some(),
             "brew": brew().is_some(),
             "bun": which("bun").is_some(),
             "node": which("node").is_some(),
@@ -566,7 +648,7 @@ pub fn readiness(home: &Path) -> Result<Value> {
 }
 
 /// A program on PATH.
-fn which(name: &str) -> Option<PathBuf> {
+pub(crate) fn which(name: &str) -> Option<PathBuf> {
     std::env::var_os("PATH")?
         .to_string_lossy()
         .split(':')
@@ -575,7 +657,12 @@ fn which(name: &str) -> Option<PathBuf> {
 }
 
 /// The build tools an app's builds run, by Homebrew formula: (formula, the program it puts on PATH).
-const TOOLS: [(&str, &str); 3] = [("bun", "bun"), ("node", "node"), ("cocoapods", "pod")];
+const TOOLS: [(&str, &str); 4] = [
+    ("bun", "bun"),
+    ("node", "node"),
+    ("cocoapods", "pod"),
+    ("gh", "gh"),
+];
 
 /// Homebrew, where it lives on either kind of Mac.
 pub fn brew() -> Option<PathBuf> {
@@ -631,9 +718,14 @@ pub fn clone_app(home: &Path, key: &str) -> Result<PathBuf> {
         );
     }
     fs::create_dir_all(&ws)?;
+    // With this Mac's GitHub sign-in, for private repos; never a password prompt nobody can answer.
     let out = Command::new("git")
-        .args(["clone", "--quiet", &format!("https://{repo}.git")])
+        .arg("clone")
+        .args(crate::github::clone_auth())
+        .args(["--quiet", &format!("https://{repo}.git")])
         .arg(&dest)
+        .env("GIT_TERMINAL_PROMPT", "0")
+        .stdin(std::process::Stdio::null())
         .output()?;
     if !out.status.success() {
         bail!(
@@ -641,7 +733,7 @@ pub fn clone_app(home: &Path, key: &str) -> Result<PathBuf> {
             String::from_utf8_lossy(&out.stderr).trim()
         );
     }
-    let app = dest.join(sub);
+    let app = if sub.is_empty() { dest } else { dest.join(sub) };
     add_app(home, &app)?;
     Ok(app)
 }
@@ -1171,8 +1263,12 @@ pub async fn run(d: S) {
             tokio::spawn(follow(d.clone(), cfg.clone(), local, remote, sent));
         }
     }
+    tokio::spawn(sync_loop(home.clone()));
     let mut caps_at: Option<Instant> = None;
     loop {
+        if CAPS_STALE.swap(false, std::sync::atomic::Ordering::Relaxed) {
+            caps_at = None;
+        }
         if caps_at.is_none_or(|t| t.elapsed() >= CAPS_EVERY) {
             let (d2, c2) = (d.clone(), cfg.clone());
             let sent = tokio::task::spawn_blocking(move || report_caps(&d2, &c2)).await;

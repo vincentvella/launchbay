@@ -4,6 +4,7 @@ import { ScrollView, Text, View } from 'react-native';
 
 import type { QueueView, Readiness, RunnerStatus } from '../api';
 import { queueView, readiness as loadReadiness, setPaused } from '../api';
+import { updateText } from '../format';
 import { BuildingNow } from './BuildingNow';
 import { Button } from './Button';
 import { Checklist } from './Checklist';
@@ -91,6 +92,7 @@ export function Dashboard({ now, onChanged, status, token }: Props) {
           <Text className="text-[15px] font-semibold text-stone-900 dark:text-stone-100">{status.queue?.name}</Text>
           <Text className="text-[11px] text-stone-500 dark:text-stone-400" numberOfLines={1}>
             {queueError ? `can't reach ${host}` : `on ${host}`} · Launchbay {status.version}
+            {updateText(status.update)}
           </Text>
         </View>
         <Text className={status.paused ? 'text-stone-500' : 'text-green-700 dark:text-green-400'}>

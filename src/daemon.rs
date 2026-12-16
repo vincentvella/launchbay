@@ -106,6 +106,7 @@ pub async fn run(
     tokio::spawn(tag_loop(d.clone()));
     tokio::spawn(crate::runner::run(d.clone()));
     tokio::spawn(crate::runner::watch_joins(d.clone()));
+    tokio::spawn(crate::update::run(d.clone()));
     if let Some(policy) = d.prune {
         tokio::spawn(prune_loop(d.clone(), policy));
     }
@@ -143,6 +144,7 @@ pub async fn run(
         .route("/runner/join", post(runner_join))
         .route("/runner/clone", post(runner_clone))
         .route("/runner/adopt", post(runner_adopt))
+        .route("/runner/github-login", post(runner_github_login))
         .route("/runner/import", post(runner_import))
         .route("/runner/pause", post(runner_pause))
         .route("/runner/install-tools", post(runner_install_tools))
@@ -538,6 +540,7 @@ async fn runner_status(State(d): State<S>) -> ApiResult<Json<Value>> {
         "joining": crate::runner::joining(),
         "paused": crate::runner::paused(&d.home),
         "building": building,
+        "update": crate::update::state(),
     })))
 }
 
@@ -585,6 +588,12 @@ async fn runner_clone(State(d): State<S>, Json(c): Json<RunnerClone>) -> ApiResu
     let home = d.home.clone();
     let path = blocking(move || crate::runner::clone_app(&home, &c.key)).await?;
     Ok(Json(json!({ "path": path })))
+}
+
+/// Signs this Mac in to GitHub from the runner app: the one-time code to enter at the URL.
+async fn runner_github_login() -> ApiResult<Json<Value>> {
+    let login = blocking(crate::github::start_login).await?;
+    Ok(Json(json!(login)))
 }
 
 /// "Build it here": a checkout of a suggested app, found on this Mac.

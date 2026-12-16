@@ -6,12 +6,25 @@ import { adoptApp, cloneApp, installTools } from '../api';
 import { appName } from '../format';
 import { Button } from './Button';
 import { CheckRow } from './CheckRow';
+import { GitHubRow } from './GitHubRow';
 import { Section } from './Section';
 
 interface Props {
   onChanged: () => void;
   readiness: Readiness | null;
   token: string;
+}
+
+function missingDetail(m: Readiness['missing'][number]): string {
+  if (m.error) {
+    return `Couldn't set it up: ${m.error}`;
+  }
+  if (m.auto) {
+    return 'Yours on GitHub: setting it up here by itself';
+  }
+  return m.path
+    ? `On your queue; found in ${m.path.replace(/^\/Users\/[^/]+/, '~')}`
+    : 'On your queue, not on this Mac. Apps whose keys your laptop sends arrive by themselves';
 }
 
 /** What this Mac has and lacks to build each app, with a button where Launchbay can do it. */
@@ -53,7 +66,12 @@ export function Checklist({ onChanged, readiness, token }: Props) {
   }
 
   const { toolchain, tools, uploads } = readiness;
-  const missingTools = [tools.bun ? null : 'bun', tools.node ? null : 'node', tools.cocoapods ? null : 'CocoaPods'].filter(Boolean);
+  const missingTools = [
+    tools.bun ? null : 'bun',
+    tools.node ? null : 'node',
+    tools.cocoapods ? null : 'CocoaPods',
+    tools.gh ? null : 'the GitHub CLI',
+  ].filter(Boolean);
   const toolsDetail = !missingTools.length
     ? undefined
     : tools.brew
@@ -69,9 +87,10 @@ export function Checklist({ onChanged, readiness, token }: Props) {
           ) : undefined
         }
         detail={installing && missingTools.length ? 'Installing; this takes a few minutes' : toolsDetail}
-        label="Build tools (bun, node, CocoaPods)"
+        label="Build tools (bun, node, CocoaPods, GitHub CLI)"
         ok={!missingTools.length}
       />
+      <GitHubRow github={readiness.github} onError={setError} token={token} />
       <CheckRow
         detail={toolchain.android_sdk ? undefined : 'Install Android Studio and run its setup, which downloads the SDK'}
         label="Android SDK"
@@ -91,17 +110,15 @@ export function Checklist({ onChanged, readiness, token }: Props) {
       {readiness.missing.map((m) => (
         <CheckRow
           action={
-            <Button
-              disabled={cloning !== null}
-              label={cloning === m.key ? '…' : m.path ? 'Build it here' : 'Clone'}
-              onPress={() => take(m.key, Boolean(m.path))}
-            />
+            m.auto && !m.error ? undefined : (
+              <Button
+                disabled={cloning !== null}
+                label={cloning === m.key ? '…' : m.path ? 'Build it here' : 'Clone'}
+                onPress={() => take(m.key, Boolean(m.path))}
+              />
+            )
           }
-          detail={
-            m.path
-              ? `On your queue; found in ${m.path.replace(/^\/Users\/[^/]+/, '~')}`
-              : 'On your queue, not on this Mac. Apps whose keys your laptop sends arrive by themselves'
-          }
+          detail={missingDetail(m)}
           key={m.key}
           label={appName(m.key)}
           ok={false}
