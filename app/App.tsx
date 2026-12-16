@@ -11,11 +11,14 @@ import { Button } from './src/components/Button';
 import { HistoryView } from './src/components/HistoryView';
 import { JobDetail } from './src/components/JobDetail';
 import { JobList } from './src/components/JobList';
+import { Banner } from './src/components/Banner';
 import { JoinRequests } from './src/components/JoinRequests';
+import { healthWarning } from './src/health';
 import { ListingsView } from './src/components/ListingsView';
 import { NewBuildForm } from './src/components/NewBuildForm';
 import type { Connection } from './src/useDaemon';
 import { useDaemon } from './src/useDaemon';
+import { useHealth } from './src/useHealth';
 import { isTransientLocation } from './src/install';
 import { shellQuote } from './src/shell';
 
@@ -102,6 +105,9 @@ export default function App() {
   const [selectedId, setSelectedId] = useState<number | null>(null);
   const [showForm, setShowForm] = useState(false);
   const [view, setView] = useState<'history' | 'jobs' | 'listings' | 'macs'>('jobs');
+  const health = useHealth();
+  const warning = health && healthWarning(health);
+  const [dismissed, setDismissed] = useState(false);
 
   useEffect(() => {
     windowControl.setMinimumSize(900, 560);
@@ -134,7 +140,12 @@ export default function App() {
           <Button label="Store listings" onPress={() => setView('listings')} primary={view === 'listings'} />
           <Button label="Build Macs" onPress={() => setView('macs')} primary={view === 'macs'} />
         </View>
-        <View className="ml-auto">
+        <View className="ml-auto flex-row items-center gap-3">
+          {health && (
+            <Text className={warning ? 'text-[12px] text-orange-700 dark:text-orange-300' : 'text-[12px] text-stone-400'}>
+              {health.threads} threads · {health.files} files
+            </Text>
+          )}
           <Button
             disabled={connection !== 'live'}
             label={showForm ? 'Close' : 'New build'}
@@ -143,6 +154,7 @@ export default function App() {
           />
         </View>
       </View>
+      {warning && !dismissed && <Banner message={warning} onDismiss={() => setDismissed(true)} />}
       {connection === 'live' && token && <JoinRequests token={token} />}
       {showForm && token && <NewBuildForm onQueued={onQueued} token={token} />}
       {connection === 'down' && !jobs.length ? (
