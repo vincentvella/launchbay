@@ -713,15 +713,16 @@ async fn app_export(State(d): State<S>, Json(e): Json<AppExport>) -> ApiResult<J
 /// The apps whose keys this Mac could send a joining Mac: the apps it has built.
 async fn queue_sendable(State(d): State<S>) -> ApiResult<Json<Value>> {
     let projects = d.with_db(|db| db.projects()).map_err(ise)?;
+    // One per app, named after its repo (a worktree's folder is "slot-1"), most recent checkout first.
+    let mut seen = std::collections::HashSet::new();
     let apps: Vec<Value> = projects
         .into_iter()
         .filter(|p| crate::runner::looks_like_app(FsPath::new(p)))
-        .map(|p| {
-            let name = FsPath::new(&p)
-                .file_name()
-                .map(|n| n.to_string_lossy().into_owned())
-                .unwrap_or_default();
-            json!({ "project": p, "name": name })
+        .filter_map(|p| {
+            let key = crate::runner::app_key(FsPath::new(&p)).ok()?;
+            let name = key.rsplit(['/', '#']).next().unwrap_or(&key).to_string();
+            seen.insert(key)
+                .then(|| json!({ "project": p, "name": name }))
         })
         .collect();
     Ok(Json(json!(apps)))
