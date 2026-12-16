@@ -373,7 +373,12 @@ pub fn readiness(home: &Path) -> Result<Value> {
                 Some(p) => {
                     add_app(home, p)?;
                 }
-                None => missing.push(json!({ "key": key, "clone": clone_hint(&key) })),
+                // No checkout here: make one. Only a failed clone is left for the person.
+                None => {
+                    if let Err(e) = clone_app(home, &key) {
+                        missing.push(json!({ "key": key, "clone": clone_hint(&key), "error": format!("{e:#}") }));
+                    }
+                }
             }
         }
     }
@@ -410,7 +415,54 @@ pub fn readiness(home: &Path) -> Result<Value> {
             "ios": caps.iter().any(|c| c == "upload:ios"),
             "android": caps.iter().any(|c| c == "upload:android"),
         },
+        "tools": {
+            "brew": brew().is_some(),
+            "bun": which("bun").is_some(),
+            "node": which("node").is_some(),
+            "cocoapods": which("pod").is_some(),
+        },
     }))
+}
+
+/// A program on PATH.
+fn which(name: &str) -> Option<PathBuf> {
+    std::env::var_os("PATH")?
+        .to_string_lossy()
+        .split(':')
+        .map(|d| Path::new(d).join(name))
+        .find(|p| p.is_file())
+}
+
+/// The build tools an app's builds run, by Homebrew formula: (formula, the program it puts on PATH).
+const TOOLS: [(&str, &str); 3] = [("bun", "bun"), ("node", "node"), ("cocoapods", "pod")];
+
+/// Homebrew, where it lives on either kind of Mac.
+pub fn brew() -> Option<PathBuf> {
+    which("brew").or_else(|| {
+        ["/opt/homebrew/bin/brew", "/usr/local/bin/brew"]
+            .iter()
+            .map(PathBuf::from)
+            .find(|p| p.is_file())
+    })
+}
+
+/// The `brew install` that adds the build tools this Mac lacks, for the runner app's button; None
+/// when it has them all. Errors without Homebrew, which is the one thing the person installs.
+pub fn install_tools_cmd() -> Result<Option<Vec<String>>> {
+    let missing: Vec<&str> = TOOLS
+        .iter()
+        .filter(|(_, bin)| which(bin).is_none())
+        .map(|(formula, _)| *formula)
+        .collect();
+    if missing.is_empty() {
+        return Ok(None);
+    }
+    let brew = brew().context(
+        "Homebrew isn't installed: paste the install line from brew.sh in Terminal first",
+    )?;
+    let mut cmd = vec![brew.to_string_lossy().into_owned(), "install".into()];
+    cmd.extend(missing.iter().map(|m| m.to_string()));
+    Ok(Some(cmd))
 }
 
 /// Clones an app the queue knows into `~/Workspace`, when the person clicks Clone.
@@ -659,7 +711,11 @@ pub fn remove_app(home: &Path, key_or_path: &str) -> Result<String> {
 /// Tells the queue about apps (their keys), so a Mac that joins later can find its checkouts.
 pub fn register_apps(home: &Path, projects: &[PathBuf]) -> Result<Vec<String>> {
     let (_, q) = Queue::open(home)?;
-    let mut keys: Vec<String> = projects.iter().filter_map(|p| app_key(p).ok()).collect();
+    let mut keys: Vec<String> = projects
+        .iter()
+        .filter(|p| looks_like_app(p))
+        .filter_map(|p| app_key(p).ok())
+        .collect();
     keys.sort();
     keys.dedup();
     if keys.is_empty() {
@@ -667,6 +723,22 @@ pub fn register_apps(home: &Path, projects: &[PathBuf]) -> Result<Vec<String>> {
     }
     q.json("PUT", "/apps", Some(json!({ "keys": keys })))?;
     Ok(keys)
+}
+
+/// A folder Launchbay can build: an Expo, Flutter or native mobile project, or one with Launchbay
+/// settings. A job's working folder can be anything (`launchbay add` runs any command), and only
+/// apps belong in the queue's list, which other Macs clone from.
+pub fn looks_like_app(dir: &Path) -> bool {
+    [
+        "eas.json",
+        "app.json",
+        "launchbay.toml",
+        "pubspec.yaml",
+        "ios",
+        "android",
+    ]
+    .iter()
+    .any(|f| dir.join(f).exists())
 }
 
 /// The folders `runner setup` looks in for checkouts: the usual project homes that exist.

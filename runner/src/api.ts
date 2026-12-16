@@ -59,8 +59,9 @@ export interface AppReadiness {
 /** Mirrors runner::readiness (src/runner.rs). */
 export interface Readiness {
   apps: AppReadiness[];
-  missing: { clone: string; key: string }[];
+  missing: { clone: string; error?: string; key: string }[];
   toolchain: { android_sdk: boolean; emulator: boolean; simulator: boolean; xcode: boolean };
+  tools: { brew: boolean; bun: boolean; cocoapods: boolean; node: boolean };
   uploads: { android: boolean; ios: boolean };
 }
 
@@ -100,6 +101,8 @@ export const cloneApp = (token: string, key: string): Promise<{ path: string }> 
   request(token, 'POST', '/runner/clone', { key });
 export const importFile = (token: string, path: string, passphrase: string): Promise<Imported> =>
   request(token, 'POST', '/runner/import', { passphrase, path });
+/** Installs the build tools this Mac lacks with Homebrew; the job's id, or null when nothing was missing. */
+export const installTools = (token: string): Promise<{ job: number | null }> => request(token, 'POST', '/runner/install-tools');
 export const setPaused = (token: string, paused: boolean): Promise<{ paused: boolean }> =>
   request(token, 'POST', '/runner/pause', { paused });
 

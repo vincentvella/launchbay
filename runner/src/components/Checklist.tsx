@@ -2,7 +2,7 @@ import { useState } from 'react';
 import { Text, View } from 'react-native';
 
 import type { Readiness } from '../api';
-import { cloneApp } from '../api';
+import { cloneApp, installTools } from '../api';
 import { appName } from '../format';
 import { Button } from './Button';
 import { CheckRow } from './CheckRow';
@@ -17,6 +17,7 @@ interface Props {
 /** What this Mac has and lacks to build each app, with a button where Launchbay can do it. */
 export function Checklist({ onChanged, readiness, token }: Props) {
   const [cloning, setCloning] = useState<string | null>(null);
+  const [installing, setInstalling] = useState(false);
   const [error, setError] = useState<string | null>(null);
 
   if (!readiness) {
@@ -40,12 +41,39 @@ export function Checklist({ onChanged, readiness, token }: Props) {
     }
   }
 
-  const { toolchain, uploads } = readiness;
+  async function install(): Promise<void> {
+    setInstalling(true);
+    setError(null);
+    try {
+      await installTools(token);
+    } catch (e) {
+      setError(e instanceof Error ? e.message : String(e));
+      setInstalling(false);
+    }
+  }
+
+  const { toolchain, tools, uploads } = readiness;
+  const missingTools = [tools.bun ? null : 'bun', tools.node ? null : 'node', tools.cocoapods ? null : 'CocoaPods'].filter(Boolean);
+  const toolsDetail = !missingTools.length
+    ? undefined
+    : tools.brew
+      ? `Missing ${missingTools.join(', ')}; Launchbay installs them with Homebrew`
+      : 'Install Homebrew first: paste the line from brew.sh in Terminal, then come back';
   return (
     <Section title="This Mac">
       <CheckRow detail={toolchain.xcode ? undefined : 'Install Xcode from the App Store, then open it once'} label="Xcode" ok={toolchain.xcode} />
       <CheckRow
-        detail={toolchain.android_sdk ? undefined : 'Install Android Studio and its SDK; set ANDROID_HOME in your shell, then set up Launchbay again'}
+        action={
+          missingTools.length && tools.brew ? (
+            <Button disabled={installing} label={installing ? 'Installing…' : 'Install'} onPress={install} />
+          ) : undefined
+        }
+        detail={installing && missingTools.length ? 'Installing; this takes a few minutes' : toolsDetail}
+        label="Build tools (bun, node, CocoaPods)"
+        ok={!missingTools.length}
+      />
+      <CheckRow
+        detail={toolchain.android_sdk ? undefined : 'Install Android Studio and run its setup, which downloads the SDK'}
         label="Android SDK"
         ok={toolchain.android_sdk}
       />
@@ -63,7 +91,7 @@ export function Checklist({ onChanged, readiness, token }: Props) {
       {readiness.missing.map((m) => (
         <CheckRow
           action={<Button disabled={cloning !== null} label={cloning === m.key ? 'Cloning…' : 'Clone'} onPress={() => clone(m.key)} />}
-          detail="Not on this Mac yet"
+          detail={m.error ? `Couldn't clone it: ${m.error}` : 'Not on this Mac yet'}
           key={m.key}
           label={appName(m.key)}
           ok={false}

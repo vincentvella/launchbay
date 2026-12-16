@@ -543,6 +543,7 @@ enum Cmd {
 fn main() -> Result<()> {
     // Settings an `app import` brought, before anything reads the environment (clap included).
     transfer::load_env_file(&home());
+    toolchain_defaults();
     let cli = Cli::parse();
     let port = cli.port;
     match cli.cmd {
@@ -1400,6 +1401,46 @@ fn transfer_cmd(action: TransferAction) -> Result<()> {
             Ok(())
         }
     }
+}
+
+/// Where Android Studio and Homebrew put things on a Mac whose shell never said: the SDK, the
+/// Java that Android Studio bundles, and Homebrew's and bun's bin folders on PATH. Only fills what
+/// the environment leaves unset, so a shell's own settings win. Called first thing in main, before
+/// any thread starts.
+fn toolchain_defaults() {
+    let Some(home) = std::env::var_os("HOME").map(PathBuf::from) else {
+        return;
+    };
+    let set = |k: &str, v: &Path| {
+        if std::env::var_os(k).is_none() && v.is_dir() {
+            // SAFETY: called from main before any thread starts.
+            unsafe { std::env::set_var(k, v) };
+        }
+    };
+    if std::env::var_os("ANDROID_SDK_ROOT").is_none() {
+        set("ANDROID_HOME", &home.join("Library/Android/sdk"));
+    }
+    set(
+        "JAVA_HOME",
+        Path::new("/Applications/Android Studio.app/Contents/jbr/Contents/Home"),
+    );
+    let path = std::env::var("PATH").unwrap_or_default();
+    let mut dirs: Vec<String> = path
+        .split(':')
+        .filter(|d| !d.is_empty())
+        .map(String::from)
+        .collect();
+    for extra in [
+        "/opt/homebrew/bin".to_string(),
+        "/usr/local/bin".to_string(),
+        home.join(".bun/bin").to_string_lossy().into_owned(),
+    ] {
+        if Path::new(&extra).is_dir() && !dirs.contains(&extra) {
+            dirs.push(extra);
+        }
+    }
+    // SAFETY: as above.
+    unsafe { std::env::set_var("PATH", dirs.join(":")) };
 }
 
 fn default_name() -> Result<String> {

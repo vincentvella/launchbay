@@ -143,6 +143,7 @@ pub async fn run(
         .route("/runner/clone", post(runner_clone))
         .route("/runner/import", post(runner_import))
         .route("/runner/pause", post(runner_pause))
+        .route("/runner/install-tools", post(runner_install_tools))
         .route("/runner/queue", get(runner_queue))
         .route("/app/export", post(app_export))
         .layer(middleware::from_fn_with_state(d.clone(), auth))
@@ -629,6 +630,17 @@ async fn runner_import(State(d): State<S>, Json(i): Json<RunnerImport>) -> ApiRe
         "store": done.store,
         "restarting": restart,
     })))
+}
+
+/// Installs the build tools this Mac lacks with Homebrew, as a job whose log the app can show.
+async fn runner_install_tools(State(d): State<S>) -> ApiResult<Json<Value>> {
+    let cmd = blocking(crate::runner::install_tools_cmd).await?;
+    let Some(cmd) = cmd else {
+        return Ok(Json(json!({ "job": null })));
+    };
+    let home = std::env::var("HOME").unwrap_or_else(|_| "/".into());
+    let job = insert_job(&d, "setup", &cmd, &home, None)?;
+    Ok(Json(json!({ "job": job.id })))
 }
 
 #[derive(Deserialize)]
