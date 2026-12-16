@@ -1,8 +1,8 @@
 #!/usr/bin/env bash
 # Launchbay Runner, signed and notarized for both kinds of Mac: Apple silicon built here, Intel
 # from the runner-intel workflow (Basalt builds for the machine it runs on, so Intel comes from
-# GitHub's Intel runners; code signing doesn't care which CPU the code is for). Signs with Basalt's
-# own signApp (inside out, hardened runtime, secure timestamp), notarizes and staples, and leaves
+# GitHub's Intel runners; code signing doesn't care which CPU the code is for). Signs, notarizes and
+# staples each with Basalt's `react-native sign-macos` (inside out, hardened runtime, timestamp), leaving
 # runner/build/signed/Launchbay-Runner-<version>-{arm64,x86_64}.zip to hand out.
 #
 #   scripts/sign-runner.sh                  # Intel from the latest successful run on main
@@ -49,12 +49,7 @@ for arch in arm64 x86_64; do
   got="$(lipo -archs "$app/Contents/MacOS/basalt_appkit")"
   [ "$got" = "$arch" ] || { echo "$app is $got, not $arch" >&2; exit 1; }
   echo "==> signing and notarizing the $arch build"
-  node -e '
-    const r = require(process.argv[3] + "/runner/node_modules/basalt-core/dist/cli/releaseMacos.js");
-    const [app, identity] = [process.argv[1], process.argv[2]];
-    r.signApp(app, { identity, entitlements: null });
-    r.notarizeApp(app, r.notaryCredentials(process.env));
-  ' "$app" "$identity" "$root"
+  (cd "$root/runner" && bunx react-native sign-macos "$app" --sign "$identity" --notarize)
   spctl --assess --type execute "$app"
   mv "$out/$arch/Launchbay Runner.zip" "$out/Launchbay-Runner-$version-$arch.zip"
 done
