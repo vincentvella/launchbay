@@ -1,4 +1,4 @@
-import type { SharedJob } from './api';
+import type { RunnerStatus, SharedJob } from './api';
 
 /** `github.com/vincentvella/caliburr#apps/x` → `caliburr` (or `x` for a monorepo app). */
 export function appName(key: string | undefined): string {
@@ -29,4 +29,21 @@ export function duration(seconds: number): string {
 /** The last `n` lines of a log, without a trailing blank one. */
 export function tail(log: string, n: number): string {
   return log.replace(/\n+$/, '').split('\n').slice(-n).join('\n');
+}
+
+/** The updater's state as a few words after the version; empty when there's nothing to say. */
+export function updateText(update: RunnerStatus['update']): string {
+  if (!update) {
+    return '';
+  }
+  if (update.error) {
+    return ` · couldn't update: ${update.error}`;
+  }
+  if (update.installing) {
+    return ` · updating to ${update.latest}…`;
+  }
+  if (update.waiting && update.latest) {
+    return ` · ${update.latest} installs once the build finishes`;
+  }
+  return '';
 }

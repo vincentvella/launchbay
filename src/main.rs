@@ -1,6 +1,7 @@
 mod build;
 mod daemon;
 mod db;
+mod github;
 mod launch_test;
 mod listing;
 mod procs;
@@ -15,6 +16,7 @@ mod submit;
 mod supervise;
 mod tags;
 mod transfer;
+mod update;
 
 use anyhow::{Context, Result, bail};
 use chrono::{DateTime, Local, NaiveDateTime, NaiveTime, TimeZone};
@@ -308,6 +310,12 @@ enum Cmd {
     Secret {
         #[command(subcommand)]
         action: SecretAction,
+    },
+    /// Update the Launchbay Runner app to the latest release now (it also checks every six hours)
+    Update {
+        /// Act as this version, to try an update without a newer release (for testing)
+        #[arg(long, hide = true)]
+        as_version: Option<String>,
     },
     /// Run the daemon as a launchd agent (at login, restarted if it dies)
     Service {
@@ -695,6 +703,13 @@ fn main() -> Result<()> {
                     secrets::remove(&home(), &here(project)?, &name)
                 }
             }
+        }
+        Cmd::Update { as_version } => {
+            match update::check(&home(), false, as_version.as_deref())? {
+                Some(v) => println!("updated to {v}"),
+                None => println!("up to date"),
+            }
+            Ok(())
         }
         Cmd::Service { action } => match action {
             ServiceAction::Install { daemon_args } => service::install(&home(), &daemon_args),

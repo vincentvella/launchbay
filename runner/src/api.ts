@@ -46,6 +46,8 @@ export interface RunnerStatus {
   joining: { code: string; name: string; status: 'waiting'; url: string } | { error: string; status: 'failed' } | null;
   paused: boolean;
   queue: { kind: string; name: string; url: string } | null;
+  /** The updater's last check (src/update.rs); null when not running from the Runner app or not checked yet. */
+  update: { current: string; error?: string; installing?: boolean; latest?: string; waiting?: string } | null;
   version: string;
 }
 
@@ -60,9 +62,14 @@ export interface AppReadiness {
 export interface Readiness {
   apps: AppReadiness[];
   /** Apps on the queue this Mac doesn't build: suggestions, adopted only by the person's click. */
-  missing: { clone: string; key: string; path: string | null }[];
+  missing: { auto: boolean; clone: string; error: string | null; key: string; path: string | null }[];
+  github: {
+    gh: boolean;
+    login: string | null;
+    signing_in: { Err: string } | { Ok: { code: string; url: string } } | null;
+  };
   toolchain: { android_sdk: boolean; emulator: boolean; simulator: boolean; xcode: boolean };
-  tools: { brew: boolean; bun: boolean; cocoapods: boolean; node: boolean };
+  tools: { brew: boolean; bun: boolean; cocoapods: boolean; gh: boolean; node: boolean };
   uploads: { android: boolean; ios: boolean };
 }
 
@@ -98,6 +105,9 @@ export const readiness = (token: string): Promise<Readiness> => request(token, '
 export const queueView = (token: string): Promise<QueueView> => request(token, 'GET', '/runner/queue');
 export const join = (token: string, url: string, name: string): Promise<{ code: string }> =>
   request(token, 'POST', '/runner/join', { name, url });
+/** Starts signing this Mac in to GitHub: the one-time code, and where to enter it. */
+export const githubLogin = (token: string): Promise<{ code: string; url: string }> =>
+  request(token, 'POST', '/runner/github-login');
 export const adoptApp = (token: string, key: string): Promise<{ path: string }> =>
   request(token, 'POST', '/runner/adopt', { key });
 export const cloneApp = (token: string, key: string): Promise<{ path: string }> =>
