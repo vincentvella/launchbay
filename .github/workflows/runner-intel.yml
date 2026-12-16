@@ -24,20 +24,24 @@ jobs:
       - uses: Swatinem/rust-cache@v2
       - uses: oven-sh/setup-bun@v2
         with: { bun-version: latest }
-      # What Basalt builds with and the app embeds (see the package step's "embedded" line), and
-      # every package they need: the folders to cache.
+      # The libraries Basalt links and the app embeds (see the package step's "embedded" line):
+      # cached under Homebrew's own names (`openssl` is an alias), with everything they need.
+      # cmake and ninja come with the runner, and a cached copy would clash with its own.
       - name: Homebrew packages
         id: brew-paths
-        env: { FORMULAE: cmake ninja boost fmt double-conversion glog openssl }
+        env: { LIBS: boost fmt double-conversion glog openssl }
         run: |
+          names=$(brew info --json=v2 $LIBS | jq -r '.formulae[].name')
+          all=$(echo $names $(brew deps --union $names) | tr ' ' '\n' | sort -u | tr '\n' ' ')
           {
+            echo "names=$all"
             echo "paths<<EOF"
-            for f in $FORMULAE $(brew deps --union $FORMULAE); do
+            for f in $all; do
               echo "/usr/local/Cellar/$f"
               echo "/usr/local/opt/$f"
             done
             echo EOF
-            echo "key=brew-x86_64-v1-$(echo $FORMULAE $(brew deps --union $FORMULAE) | shasum | cut -c1-12)"
+            echo "key=brew-x86_64-v2-$(echo $all | shasum | cut -c1-12)"
           } >> "$GITHUB_OUTPUT"
       - name: Restore Homebrew packages
         id: brew-cache
@@ -48,8 +52,10 @@ jobs:
       - name: Install Homebrew packages
         env: { HOMEBREW_NO_AUTO_UPDATE: 1, HOMEBREW_NO_INSTALL_UPGRADE: 1 }
         run: |
-          brew install cmake ninja boost fmt double-conversion glog openssl
-          brew link --overwrite cmake ninja || true
+          brew install cmake ninja ${{ steps.brew-paths.outputs.names }}
+          # A restored package is "installed" but not linked into /usr/local/lib and include,
+          # where CMake looks; keg-only ones (openssl) refuse, and don't need it.
+          for f in ${{ steps.brew-paths.outputs.names }}; do brew link --overwrite "$f" >/dev/null 2>&1 || true; done
       - name: Save Homebrew packages
         if: always() && steps.brew-cache.outputs.cache-hit != 'true'
         uses: actions/cache/save@v4
