@@ -362,19 +362,26 @@ pub fn approve_and_send(
     Ok(json!({ "name": name, "kind": v["kind"], "sent": sent }))
 }
 
+/// What collecting parcels changed: an app put in place (so the queue should hear what this Mac
+/// can build now), and store credentials (which the daemon only reads at start).
+#[derive(Default)]
+struct Received {
+    apps: bool,
+    store: bool,
+}
+
 /// Collects the app keys other Macs sent this one and puts each in place in its checkout (cloning
-/// the app if needed). Returns whether any brought store credentials, which the daemon only reads
-/// at start.
-fn receive_parcels(home: &Path, cfg: &Config) -> Result<bool> {
+/// the app if needed): keys sent at approval are how a Mac is given an app to build.
+fn receive_parcels(home: &Path, cfg: &Config) -> Result<Received> {
     let q = Queue::new(&cfg.url, Some(cfg.token.clone()));
     let parcels = q.json("GET", "/parcels", None)?;
     let parcels = parcels.as_array().cloned().unwrap_or_default();
     if parcels.is_empty() {
-        return Ok(false);
+        return Ok(Received::default());
     }
     let id = identity(home)?;
     let user = PathBuf::from(std::env::var("HOME").context("HOME is not set")?);
-    let mut restart = false;
+    let mut got = Received::default();
     for p in parcels {
         let from = p["sender"].as_str().unwrap_or("?").to_string();
         let opened = (|| -> Result<crate::transfer::Imported> {
@@ -412,11 +419,14 @@ fn receive_parcels(home: &Path, cfg: &Config) -> Result<bool> {
             Ok(done)
         })();
         match opened {
-            Ok(done) => restart |= done.store.iter().any(|s| s != "EAS login"),
+            Ok(done) => {
+                got.apps = true;
+                got.store |= done.store.iter().any(|s| s != "EAS login");
+            }
             Err(e) => eprintln!("runner: keys from {from} not put in place: {e:#}"),
         }
     }
-    Ok(restart)
+    Ok(got)
 }
 
 // ---- for the runner app: a Mac set up and watched without the terminal ----
@@ -490,8 +500,11 @@ pub fn set_paused(home: &Path, paused: bool) -> Result<()> {
 }
 
 /// What the runner app's checklist shows: each app this Mac builds and what it still needs per
-/// platform, the queue's apps it has no checkout of (adding any it finds), the toolchain, and
-/// upload rights.
+/// platform, the toolchain, upload rights, and the queue's other apps as suggestions.
+///
+/// The queue's app list is only ever a suggestion: any Mac on the queue can add to it, so a stolen
+/// device token could list any repo. A Mac builds only apps it was given: by keys sent to it when
+/// it was approved, or by the person on it ("Build it here", "Clone", `runner app add`).
 pub fn readiness(home: &Path) -> Result<Value> {
     let mut missing = Vec::new();
     if let Ok((_, q)) = Queue::open(home) {
@@ -506,17 +519,8 @@ pub fn readiness(home: &Path) -> Result<Value> {
         let wanted: Vec<String> = keys.into_iter().filter(|k| !mine.contains_key(k)).collect();
         let found = find_checkouts(&search_dirs(), &wanted);
         for key in wanted {
-            match found.get(&key) {
-                Some(p) => {
-                    add_app(home, p)?;
-                }
-                // No checkout here: make one. Only a failed clone is left for the person.
-                None => {
-                    if let Err(e) = clone_app(home, &key) {
-                        missing.push(json!({ "key": key, "clone": clone_hint(&key), "error": format!("{e:#}") }));
-                    }
-                }
-            }
+            // Suggested, never adopted: the person decides.
+            missing.push(json!({ "key": key, "clone": clone_hint(&key), "path": found.get(&key) }));
         }
     }
     let apps: Vec<Value> = apps(home)
@@ -600,6 +604,17 @@ pub fn install_tools_cmd() -> Result<Option<Vec<String>>> {
     let mut cmd = vec![brew.to_string_lossy().into_owned(), "install".into()];
     cmd.extend(missing.iter().map(|m| m.to_string()));
     Ok(Some(cmd))
+}
+
+/// Starts building an app the queue suggested, from a checkout found on this Mac, when the person
+/// clicks "Build it here".
+pub fn adopt_app(home: &Path, key: &str) -> Result<PathBuf> {
+    let key = normalize_key(key);
+    let path = find_checkouts(&search_dirs(), std::slice::from_ref(&key))
+        .remove(&key)
+        .with_context(|| format!("no checkout of {key} on this Mac"))?;
+    add_app(home, &path)?;
+    Ok(path)
 }
 
 /// Clones an app the queue knows into `~/Workspace`, when the person clicks Clone.
@@ -934,7 +949,11 @@ pub fn find_checkouts(dirs: &[PathBuf], keys: &[String]) -> BTreeMap<String, Pat
         let base = normalize_remote(&remote);
         for key in keys {
             let (k_base, sub) = key.split_once('#').unwrap_or((key.as_str(), ""));
-            let dir = repo.join(sub);
+            let dir = if sub.is_empty() {
+                repo.clone()
+            } else {
+                repo.join(sub)
+            };
             if k_base == base && dir.is_dir() {
                 found.entry(key.clone()).or_insert(dir);
             }
@@ -1153,9 +1172,14 @@ pub async fn run(d: S) {
             }
         }
         let (h2, c2) = (home.clone(), cfg.clone());
-        if let Ok(Ok(true)) = tokio::task::spawn_blocking(move || receive_parcels(&h2, &c2)).await {
-            // Store keys arrived: Launchbay reads them at start.
-            let _ = tokio::task::spawn_blocking(crate::service::restart).await;
+        if let Ok(Ok(got)) = tokio::task::spawn_blocking(move || receive_parcels(&h2, &c2)).await {
+            if got.store {
+                // Store keys arrived: Launchbay reads them at start.
+                let _ = tokio::task::spawn_blocking(crate::service::restart).await;
+            }
+            if got.apps {
+                caps_at = None; // tell the queue at once what this Mac can build now
+            }
         }
         let room = !paused(&home) && ["ios", "android"].iter().any(|l| d.lane_has_room(l));
         let claimed = if room {

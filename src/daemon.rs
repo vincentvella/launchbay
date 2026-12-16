@@ -142,6 +142,7 @@ pub async fn run(
         .route("/runner/readiness", get(runner_readiness))
         .route("/runner/join", post(runner_join))
         .route("/runner/clone", post(runner_clone))
+        .route("/runner/adopt", post(runner_adopt))
         .route("/runner/import", post(runner_import))
         .route("/runner/pause", post(runner_pause))
         .route("/runner/install-tools", post(runner_install_tools))
@@ -583,6 +584,13 @@ struct RunnerClone {
 async fn runner_clone(State(d): State<S>, Json(c): Json<RunnerClone>) -> ApiResult<Json<Value>> {
     let home = d.home.clone();
     let path = blocking(move || crate::runner::clone_app(&home, &c.key)).await?;
+    Ok(Json(json!({ "path": path })))
+}
+
+/// "Build it here": a checkout of a suggested app, found on this Mac.
+async fn runner_adopt(State(d): State<S>, Json(c): Json<RunnerClone>) -> ApiResult<Json<Value>> {
+    let home = d.home.clone();
+    let path = blocking(move || crate::runner::adopt_app(&home, &c.key)).await?;
     Ok(Json(json!({ "path": path })))
 }
 

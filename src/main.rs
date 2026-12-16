@@ -1533,8 +1533,13 @@ fn runner_setup(
         if let Some(p) = mine.get(key) {
             println!("✓ {key}: {}", p.display());
         } else if let Some(p) = found.get(key) {
-            runner::add_app(home, p)?;
-            println!("✓ {key}: found {}", p.display());
+            // A suggestion from the queue's list, which any Mac on it can add to: not adopted
+            // without the person saying so.
+            todo.push(format!(
+                "{key}: found {}. To build it on this Mac: launchbay runner app add --project '{}'",
+                p.display(),
+                p.display()
+            ));
         } else {
             todo.push(format!(
                 "{key}: no checkout here. Clone it, then run setup again:\n      {}",

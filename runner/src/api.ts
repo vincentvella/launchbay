@@ -59,7 +59,8 @@ export interface AppReadiness {
 /** Mirrors runner::readiness (src/runner.rs). */
 export interface Readiness {
   apps: AppReadiness[];
-  missing: { clone: string; error?: string; key: string }[];
+  /** Apps on the queue this Mac doesn't build: suggestions, adopted only by the person's click. */
+  missing: { clone: string; key: string; path: string | null }[];
   toolchain: { android_sdk: boolean; emulator: boolean; simulator: boolean; xcode: boolean };
   tools: { brew: boolean; bun: boolean; cocoapods: boolean; node: boolean };
   uploads: { android: boolean; ios: boolean };
@@ -97,6 +98,8 @@ export const readiness = (token: string): Promise<Readiness> => request(token, '
 export const queueView = (token: string): Promise<QueueView> => request(token, 'GET', '/runner/queue');
 export const join = (token: string, url: string, name: string): Promise<{ code: string }> =>
   request(token, 'POST', '/runner/join', { name, url });
+export const adoptApp = (token: string, key: string): Promise<{ path: string }> =>
+  request(token, 'POST', '/runner/adopt', { key });
 export const cloneApp = (token: string, key: string): Promise<{ path: string }> =>
   request(token, 'POST', '/runner/clone', { key });
 export const importFile = (token: string, path: string, passphrase: string): Promise<Imported> =>

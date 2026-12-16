@@ -69,10 +69,14 @@ printf '{"android":{"keystore":{"keystorePath":"credentials/upload.jks","keystor
 lb a runner approve "$CODE" --send "$T/app-a" | grep -q "sent .*keys, encrypted for it" || fail "approve --send didn't send"
 wait $SETUP || { cat "$T/setup-b.log"; fail "mac-b's setup failed"; }
 grep -q "found .*/user-b/Workspace/app-b" "$T/setup-b.log" || { cat "$T/setup-b.log"; fail "setup didn't find mac-b's checkout"; }
+# Found, but only suggested: the queue's list isn't trusted to add apps.
+grep -q "runner app add" "$T/setup-b.log" || { cat "$T/setup-b.log"; fail "setup adopted a suggested app"; }
 ok "the first Mac joins with the setup token; the second sets itself up in one command, found its checkout, and was approved by its code"
 
 for h in a b; do
-  LAUNCHBAY_HOME=$T/$h LAUNCHBAY_PORT=$(port "$h") "$BIN" daemon --no-notify --limit android=1 >>"$T/$h/daemon.log" 2>&1 &
+  # mac-b's own home, so the checkouts it looks in (and any it clones) are the test's, not yours.
+  user=$HOME; [ $h = b ] && user=$T/user-b
+  HOME=$user LAUNCHBAY_HOME=$T/$h LAUNCHBAY_PORT=$(port "$h") "$BIN" daemon --no-notify --limit android=1 >>"$T/$h/daemon.log" 2>&1 &
 done
 for _ in $(seq 100); do
   [ "$(lb a runners --json | jq '[.[] | select(.caps | length > 0)] | length')" = 2 ] && break
@@ -87,9 +91,21 @@ ok "each Mac reports what it can build ($APP on Android)"
 for _ in $(seq 100); do [ -f "$T/user-b/Workspace/app-b/credentials/upload.jks" ] && break; sleep 0.2; done
 cmp -s "$T/app-a/credentials/upload.jks" "$T/user-b/Workspace/app-b/credentials/upload.jks" \
   || fail "the keystore didn't arrive on mac-b: $(tail -5 "$T/b/daemon.log")"
-[ "$(stat -f %Lp "$T/user-b/Workspace/app-b/credentials/upload.jks" 2>/dev/null || stat -c %a "$T/user-b/Workspace/app-b/credentials/upload.jks")" = 600 ] \
+mode() { if [ "$(uname)" = Darwin ]; then stat -f %Lp "$1"; else stat -c %a "$1"; fi; }
+[ "$(mode "$T/user-b/Workspace/app-b/credentials/upload.jks")" = 600 ] \
   || fail "the keystore arrived readable by others"
 ok "keys sent at approval arrive on the new Mac, encrypted in transit, 0600 on disk"
+
+# The queue's app list is a suggestion: any Mac on it can add to it, so mac-b doesn't take up an
+# app it wasn't given, even with a checkout of it right there.
+git clone -q "$T/other.git" "$T/user-b/Workspace/stray"
+STRAY=$(cd "$T/user-b/Workspace/stray" && lb b runner app ls >/dev/null; git -C . remote get-url origin)
+curl -s -X PUT -H "authorization: Bearer $(jq -r .token "$T/a/queue.json")" -H 'content-type: application/json' \
+  "$Q/v1/apps" -d "{\"keys\":[\"$(echo "$STRAY" | tr 'A-Z' 'a-z' | sed 's/\.git$//')\"]}" >/dev/null
+R=$(curl -s -H "authorization: Bearer $(cat "$T/b/token")" "http://127.0.0.1:$(port b)/runner/readiness")
+echo "$R" | jq -e '.missing[] | select(.path != null and (.path | endswith("/stray")))' >/dev/null || fail "the stray app isn't suggested: $R"
+lb b runner app ls | grep -q stray && fail "mac-b took up an app it was only suggested"
+ok "an app only listed on the queue is suggested, not taken up"
 
 # Two jobs, two Macs: each takes one. The gate is closed so the first holds its Mac's one slot.
 rm "$T/gate"

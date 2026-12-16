@@ -2,7 +2,7 @@ import { useState } from 'react';
 import { Text, View } from 'react-native';
 
 import type { Readiness } from '../api';
-import { cloneApp, installTools } from '../api';
+import { adoptApp, cloneApp, installTools } from '../api';
 import { appName } from '../format';
 import { Button } from './Button';
 import { CheckRow } from './CheckRow';
@@ -28,11 +28,11 @@ export function Checklist({ onChanged, readiness, token }: Props) {
     );
   }
 
-  async function clone(key: string): Promise<void> {
+  async function take(key: string, found: boolean): Promise<void> {
     setCloning(key);
     setError(null);
     try {
-      await cloneApp(token, key);
+      await (found ? adoptApp(token, key) : cloneApp(token, key));
       onChanged();
     } catch (e) {
       setError(e instanceof Error ? e.message : String(e));
@@ -90,8 +90,18 @@ export function Checklist({ onChanged, readiness, token }: Props) {
       />
       {readiness.missing.map((m) => (
         <CheckRow
-          action={<Button disabled={cloning !== null} label={cloning === m.key ? 'Cloning…' : 'Clone'} onPress={() => clone(m.key)} />}
-          detail={m.error ? `Couldn't clone it: ${m.error}` : 'Not on this Mac yet'}
+          action={
+            <Button
+              disabled={cloning !== null}
+              label={cloning === m.key ? '…' : m.path ? 'Build it here' : 'Clone'}
+              onPress={() => take(m.key, Boolean(m.path))}
+            />
+          }
+          detail={
+            m.path
+              ? `On your queue; found in ${m.path.replace(/^\/Users\/[^/]+/, '~')}`
+              : 'On your queue, not on this Mac. Apps whose keys your laptop sends arrive by themselves'
+          }
           key={m.key}
           label={appName(m.key)}
           ok={false}
