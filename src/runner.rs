@@ -816,6 +816,8 @@ pub fn apps(home: &Path) -> BTreeMap<String, PathBuf> {
         .unwrap_or_default();
     saved
         .into_iter()
+        // A checkout that was deleted or moved isn't one: the app is offered for cloning again.
+        .filter(|(_, v)| v.is_dir())
         .map(|(k, v)| (normalize_key(&k), v))
         .collect()
 }
@@ -1579,6 +1581,19 @@ mod tests {
     }
 
     #[test]
+    fn an_app_whose_folder_is_gone_is_not_this_macs() {
+        let home = crate::submit::tests::tempdir::Dir::new();
+        let here = home.0.join("here");
+        fs::create_dir_all(&here).unwrap();
+        let saved = json!({ "github.com/a/here": here, "github.com/a/gone": home.0.join("gone") });
+        fs::write(apps_path(&home.0), saved.to_string()).unwrap();
+        assert_eq!(
+            apps(&home.0).into_keys().collect::<Vec<_>>(),
+            ["github.com/a/here"]
+        );
+    }
+
+    #[test]
     fn only_app_folders_are_apps() {
         let d = crate::submit::tests::tempdir::Dir::new();
         assert!(!looks_like_app(&d.0));
@@ -1597,15 +1612,11 @@ mod tests {
             "github.com/a/mono#apps/Mobile"
         );
         let home = crate::submit::tests::tempdir::Dir::new();
-        fs::write(
-            apps_path(&home.0),
-            r#"{"github.com/VincentVella/Caliburr": "/w/caliburr"}"#,
-        )
-        .unwrap();
-        assert_eq!(
-            apps(&home.0)["github.com/vincentvella/caliburr"],
-            PathBuf::from("/w/caliburr")
-        );
+        let checkout = home.0.join("caliburr");
+        fs::create_dir_all(&checkout).unwrap();
+        let saved = json!({ "github.com/VincentVella/Caliburr": checkout });
+        fs::write(apps_path(&home.0), saved.to_string()).unwrap();
+        assert_eq!(apps(&home.0)["github.com/vincentvella/caliburr"], checkout);
     }
 
     #[test]
