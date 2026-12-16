@@ -839,17 +839,26 @@ pub fn add_app(home: &Path, project: &Path) -> Result<String> {
     Ok(key)
 }
 
+/// Stops building an app, named by its key (`github.com/owner/repo`), its repo's name when only
+/// one app has it (`caliburr`), or its folder.
 pub fn remove_app(home: &Path, key_or_path: &str) -> Result<String> {
     let mut all = apps(home);
-    let key = match all.contains_key(key_or_path) {
-        true => key_or_path.to_string(),
-        false => {
-            let p = fs::canonicalize(key_or_path).ok();
-            all.iter()
-                .find(|(_, v)| Some(*v) == p.as_ref())
-                .map(|(k, _)| k.clone())
-                .with_context(|| format!("no app {key_or_path} on this Mac"))?
-        }
+    let wanted = normalize_key(key_or_path);
+    let path = fs::canonicalize(key_or_path).ok();
+    let by_name: Vec<&String> = all
+        .keys()
+        .filter(|k| k.rsplit(['/', '#']).next() == Some(wanted.as_str()))
+        .collect();
+    let key = if all.contains_key(&wanted) {
+        wanted
+    } else if let Some((k, _)) = all.iter().find(|(_, v)| Some(*v) == path.as_ref()) {
+        k.clone()
+    } else if let [k] = by_name[..] {
+        k.clone()
+    } else if by_name.len() > 1 {
+        bail!("more than one app is called {key_or_path}; name it in full (`runner app ls`)")
+    } else {
+        bail!("no app {key_or_path} on this Mac")
     };
     all.remove(&key);
     save_apps(home, &all)?;
@@ -1578,6 +1587,25 @@ mod tests {
             age::decrypt(&identity(&other.0).unwrap(), &sealed).is_err(),
             "another Mac's key can't open it"
         );
+    }
+
+    #[test]
+    fn an_app_is_removed_by_its_key_or_its_repos_name() {
+        let home = crate::submit::tests::tempdir::Dir::new();
+        let (a, b) = (home.0.join("a"), home.0.join("b"));
+        fs::create_dir_all(&a).unwrap();
+        fs::create_dir_all(&b).unwrap();
+        let saved = json!({ "github.com/x/caliburr": a, "github.com/x/helm": b });
+        fs::write(apps_path(&home.0), saved.to_string()).unwrap();
+        assert_eq!(
+            remove_app(&home.0, "Caliburr").unwrap(),
+            "github.com/x/caliburr"
+        );
+        assert_eq!(
+            remove_app(&home.0, "github.com/X/helm").unwrap(),
+            "github.com/x/helm"
+        );
+        assert!(remove_app(&home.0, "helm").is_err());
     }
 
     #[test]
