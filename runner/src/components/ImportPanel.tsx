@@ -59,7 +59,9 @@ export function ImportPanel({ dropped, onImported, token }: Props) {
   return (
     <Section title="Signing and secrets">
       <Text className="text-[12px] text-stone-500 dark:text-stone-400">
-        On your laptop: Launchbay, Build Macs, Export. AirDrop the file here and drop it on this window, or choose it.
+        They arrive by themselves when your laptop approves this Mac with the app ticked, encrypted so only this Mac
+        can open them. For a Mac approved without them: Launchbay on the laptop, Build Macs, Export, then drop the file
+        here or choose it.
       </Text>
       <View className="flex-row items-center gap-2">
         <Button label="Choose file…" onPress={choose} />

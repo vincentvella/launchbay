@@ -2,8 +2,9 @@ import { useEffect, useState } from 'react';
 import { View } from 'react-native';
 
 import type { PendingJoin } from '../api';
-import { approveJoin, listJoins } from '../api';
+import { approveJoin, listJoins, listSendable } from '../api';
 import { Banner } from './Banner';
+import { JoinRequest } from './JoinRequest';
 
 interface Props {
   token: string;
@@ -20,6 +21,12 @@ export function JoinRequests({ token }: Props) {
   const [joins, setJoins] = useState<PendingJoin[]>([]);
   const [dismissed, setDismissed] = useState<string[]>([]);
   const [error, setError] = useState<string | null>(null);
+  const [notice, setNotice] = useState<string | null>(null);
+  const [apps, setApps] = useState<{ name: string; project: string }[]>([]);
+
+  useEffect(() => {
+    listSendable(token).then(setApps, () => setApps([]));
+  }, [token]);
 
   useEffect(() => {
     let live = true;
@@ -41,30 +48,37 @@ export function JoinRequests({ token }: Props) {
     };
   }, [token]);
 
-  async function approve(join: PendingJoin): Promise<void> {
+  async function approve(join: PendingJoin, send: string[]): Promise<void> {
     setError(null);
     try {
-      await approveJoin(token, join.code);
+      const done = await approveJoin(token, join.code, send);
       setJoins((all) => all.filter((j) => j.code !== join.code));
+      setNotice(
+        done.sent.length
+          ? `${done.name} is on your queue; its keys for ${done.sent.length} app${done.sent.length > 1 ? 's' : ''} are on their way, encrypted for it alone.`
+          : `${done.name} is on your queue.`,
+      );
     } catch (e) {
       setError(e instanceof Error ? e.message : String(e));
     }
   }
 
   const shown = joins.filter((j) => !dismissed.includes(j.code));
-  if (!shown.length && !error) {
+  if (!shown.length && !error && !notice) {
     return null;
   }
   return (
     <View>
       {shown.map((join) => (
-        <Banner
-          action={{ label: 'Approve', onPress: () => approve(join) }}
+        <JoinRequest
+          apps={apps}
+          join={join}
           key={join.code}
-          message={`${join.name} wants to join your build queue${join.kind === 'client' ? ' to queue and watch builds' : ' and take builds'}. Approve it only if it shows ${join.code}.`}
+          onApprove={(send) => approve(join, send)}
           onDismiss={() => setDismissed((d) => [...d, join.code])}
         />
       ))}
+      {notice && <Banner message={notice} onDismiss={() => setNotice(null)} />}
       {error && <Banner message={`Couldn't approve: ${error}`} onDismiss={() => setError(null)} />}
     </View>
   );

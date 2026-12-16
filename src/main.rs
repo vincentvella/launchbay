@@ -83,8 +83,14 @@ enum RunnerAction {
         #[arg(long, env = "LAUNCHBAY_QUEUE_SETUP_TOKEN", hide_env_values = true)]
         setup_token: Option<String>,
     },
-    /// Let a joining Mac in, by the code it shows
-    Approve { code: String },
+    /// Let a joining Mac in, by the code it shows; with --send, also send it an app's signing
+    /// keys, secrets and store credentials, encrypted so only that Mac can open them
+    Approve {
+        code: String,
+        /// An app's folder whose keys to send (repeat for more)
+        #[arg(long)]
+        send: Vec<PathBuf>,
+    },
     /// Take a Mac off the queue (revokes its token)
     Rm { name: String },
     /// Take this Mac off its queue
@@ -543,6 +549,7 @@ enum Cmd {
 fn main() -> Result<()> {
     // Settings an `app import` brought, before anything reads the environment (clap included).
     transfer::load_env_file(&home());
+    toolchain_defaults();
     let cli = Cli::parse();
     let port = cli.port;
     match cli.cmd {
@@ -1220,18 +1227,26 @@ fn runner_cmd(action: RunnerAction) -> Result<()> {
             name,
             setup_token,
         } => runner_setup(&home, &url, name, setup_token),
-        RunnerAction::Approve { code } => {
-            let (_, q) = runner::Queue::open(&home)?;
-            let v = q.json(
-                "POST",
-                "/approve",
-                Some(serde_json::json!({ "code": code })),
-            )?;
+        RunnerAction::Approve { code, send } => {
+            // What the daemon uploads with, then this shell over it.
+            let mut env = service::installed_env();
+            env.extend(std::env::vars().filter(|(k, _)| k.starts_with("LAUNCHBAY_")));
+            let send = send
+                .iter()
+                .map(fs::canonicalize)
+                .collect::<std::io::Result<Vec<_>>>()?;
+            let v = runner::approve_and_send(&home, &code, &send, &env)?;
             println!(
                 "{} is on the queue ({})",
                 v["name"].as_str().unwrap_or("?"),
                 v["kind"].as_str().unwrap_or("?")
             );
+            for app in v["sent"].as_array().into_iter().flatten() {
+                println!(
+                    "  sent {}'s keys, encrypted for it",
+                    app.as_str().unwrap_or("?")
+                );
+            }
             Ok(())
         }
         RunnerAction::Rm { name } => {
@@ -1402,6 +1417,46 @@ fn transfer_cmd(action: TransferAction) -> Result<()> {
     }
 }
 
+/// Where Android Studio and Homebrew put things on a Mac whose shell never said: the SDK, the
+/// Java that Android Studio bundles, and Homebrew's and bun's bin folders on PATH. Only fills what
+/// the environment leaves unset, so a shell's own settings win. Called first thing in main, before
+/// any thread starts.
+fn toolchain_defaults() {
+    let Some(home) = std::env::var_os("HOME").map(PathBuf::from) else {
+        return;
+    };
+    let set = |k: &str, v: &Path| {
+        if std::env::var_os(k).is_none() && v.is_dir() {
+            // SAFETY: called from main before any thread starts.
+            unsafe { std::env::set_var(k, v) };
+        }
+    };
+    if std::env::var_os("ANDROID_SDK_ROOT").is_none() {
+        set("ANDROID_HOME", &home.join("Library/Android/sdk"));
+    }
+    set(
+        "JAVA_HOME",
+        Path::new("/Applications/Android Studio.app/Contents/jbr/Contents/Home"),
+    );
+    let path = std::env::var("PATH").unwrap_or_default();
+    let mut dirs: Vec<String> = path
+        .split(':')
+        .filter(|d| !d.is_empty())
+        .map(String::from)
+        .collect();
+    for extra in [
+        "/opt/homebrew/bin".to_string(),
+        "/usr/local/bin".to_string(),
+        home.join(".bun/bin").to_string_lossy().into_owned(),
+    ] {
+        if Path::new(&extra).is_dir() && !dirs.contains(&extra) {
+            dirs.push(extra);
+        }
+    }
+    // SAFETY: as above.
+    unsafe { std::env::set_var("PATH", dirs.join(":")) };
+}
+
 fn default_name() -> Result<String> {
     let out = std::process::Command::new("scutil")
         .args(["--get", "LocalHostName"])
@@ -1478,8 +1533,13 @@ fn runner_setup(
         if let Some(p) = mine.get(key) {
             println!("✓ {key}: {}", p.display());
         } else if let Some(p) = found.get(key) {
-            runner::add_app(home, p)?;
-            println!("✓ {key}: found {}", p.display());
+            // A suggestion from the queue's list, which any Mac on it can add to: not adopted
+            // without the person saying so.
+            todo.push(format!(
+                "{key}: found {}. To build it on this Mac: launchbay runner app add --project '{}'",
+                p.display(),
+                p.display()
+            ));
         } else {
             todo.push(format!(
                 "{key}: no checkout here. Clone it, then run setup again:\n      {}",

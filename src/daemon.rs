@@ -137,12 +137,15 @@ pub async fn run(
         .route("/prune", post(prune_handler))
         .route("/queue/joins", get(queue_joins))
         .route("/queue/approve", post(queue_approve))
+        .route("/queue/sendable", get(queue_sendable))
         .route("/runner/status", get(runner_status))
         .route("/runner/readiness", get(runner_readiness))
         .route("/runner/join", post(runner_join))
         .route("/runner/clone", post(runner_clone))
+        .route("/runner/adopt", post(runner_adopt))
         .route("/runner/import", post(runner_import))
         .route("/runner/pause", post(runner_pause))
+        .route("/runner/install-tools", post(runner_install_tools))
         .route("/runner/queue", get(runner_queue))
         .route("/app/export", post(app_export))
         .layer(middleware::from_fn_with_state(d.clone(), auth))
@@ -584,6 +587,13 @@ async fn runner_clone(State(d): State<S>, Json(c): Json<RunnerClone>) -> ApiResu
     Ok(Json(json!({ "path": path })))
 }
 
+/// "Build it here": a checkout of a suggested app, found on this Mac.
+async fn runner_adopt(State(d): State<S>, Json(c): Json<RunnerClone>) -> ApiResult<Json<Value>> {
+    let home = d.home.clone();
+    let path = blocking(move || crate::runner::adopt_app(&home, &c.key)).await?;
+    Ok(Json(json!({ "path": path })))
+}
+
 #[derive(Deserialize)]
 struct RunnerImport {
     path: String,
@@ -629,6 +639,17 @@ async fn runner_import(State(d): State<S>, Json(i): Json<RunnerImport>) -> ApiRe
         "store": done.store,
         "restarting": restart,
     })))
+}
+
+/// Installs the build tools this Mac lacks with Homebrew, as a job whose log the app can show.
+async fn runner_install_tools(State(d): State<S>) -> ApiResult<Json<Value>> {
+    let cmd = blocking(crate::runner::install_tools_cmd).await?;
+    let Some(cmd) = cmd else {
+        return Ok(Json(json!({ "job": null })));
+    };
+    let home = std::env::var("HOME").unwrap_or_else(|_| "/".into());
+    let job = insert_job(&d, "setup", &cmd, &home, None)?;
+    Ok(Json(json!({ "job": job.id })))
 }
 
 #[derive(Deserialize)]
@@ -689,6 +710,23 @@ async fn app_export(State(d): State<S>, Json(e): Json<AppExport>) -> ApiResult<J
     .map(Json)
 }
 
+/// The apps whose keys this Mac could send a joining Mac: the apps it has built.
+async fn queue_sendable(State(d): State<S>) -> ApiResult<Json<Value>> {
+    let projects = d.with_db(|db| db.projects()).map_err(ise)?;
+    let apps: Vec<Value> = projects
+        .into_iter()
+        .filter(|p| crate::runner::looks_like_app(FsPath::new(p)))
+        .map(|p| {
+            let name = FsPath::new(&p)
+                .file_name()
+                .map(|n| n.to_string_lossy().into_owned())
+                .unwrap_or_default();
+            json!({ "project": p, "name": name })
+        })
+        .collect();
+    Ok(Json(json!(apps)))
+}
+
 /// Macs asking to join this Mac's shared queue, each with the code it shows.
 async fn queue_joins(State(d): State<S>) -> Json<Value> {
     Json(d.joins.lock().unwrap().clone())
@@ -697,15 +735,23 @@ async fn queue_joins(State(d): State<S>) -> Json<Value> {
 #[derive(Deserialize)]
 struct Approve {
     code: String,
+    /// Apps (their folders) whose keys to send the Mac, encrypted for it alone. Empty: none.
+    #[serde(default)]
+    send: Vec<String>,
 }
 
-/// Lets a Mac in, from the app's banner: the code the joining Mac shows.
+/// Lets a Mac in, from the app's banner: the code the joining Mac shows, and the apps whose keys
+/// the person ticked.
 async fn queue_approve(State(d): State<S>, Json(a): Json<Approve>) -> ApiResult<Json<Value>> {
     let home = d.home.clone();
-    let v = tokio::task::spawn_blocking(move || crate::runner::approve(&home, &a.code))
-        .await
-        .map_err(ise)?
-        .map_err(|e| bad(format!("{e:#}")))?;
+    let v = blocking(move || {
+        let env: std::collections::BTreeMap<String, String> = std::env::vars()
+            .filter(|(k, _)| k.starts_with("LAUNCHBAY_"))
+            .collect();
+        let send: Vec<PathBuf> = a.send.iter().map(PathBuf::from).collect();
+        crate::runner::approve_and_send(&home, &a.code, &send, &env)
+    })
+    .await?;
     crate::runner::refresh_joins(&d).await;
     Ok(Json(v))
 }
