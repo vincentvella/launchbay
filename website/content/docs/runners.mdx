@@ -70,8 +70,10 @@ The toolchain is the part only you can do: Xcode, and Android Studio with its SD
    Connect and Google Play credentials, so this Mac uploads what it builds.
 
 Launchbay Runner is built from `runner/` in the repo (`bun run package`). The Intel build, for
-Intel Mac minis, comes from the **Launchbay Runner (Intel)** workflow on GitHub Actions, as a zip
-to download.
+Intel Mac minis, comes from the **Launchbay Runner (Intel)** workflow on GitHub Actions;
+`scripts/sign-runner.sh` builds the Apple silicon one, takes that Intel one, and signs and
+notarizes both with your Developer ID, leaving `Launchbay-Runner-<version>-arm64.zip` and
+`-x86_64.zip` that open on any Mac without a warning.
 
 The same from a terminal: `launchbay runner setup <url>`, `launchbay app export` on the laptop and
 `launchbay app import <file>` on the build Mac.
