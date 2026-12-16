@@ -187,8 +187,14 @@ export function listJoins(token: string): Promise<PendingJoin[]> {
   return request(token, 'GET', '/queue/joins');
 }
 
-export function approveJoin(token: string, code: string): Promise<{ kind: string; name: string }> {
-  return request(token, 'POST', '/queue/approve', { code });
+/** Approves a waiting Mac; `send` names the apps (their folders) whose keys go to it, encrypted for it alone. */
+export function approveJoin(token: string, code: string, send: string[] = []): Promise<{ kind: string; name: string; sent: string[] }> {
+  return request(token, 'POST', '/queue/approve', { code, send });
+}
+
+/** The apps whose keys this Mac could send a joining one. */
+export function listSendable(token: string): Promise<{ name: string; project: string }[]> {
+  return request(token, 'GET', '/queue/sendable');
 }
 
 export function cancelJob(token: string, id: number): Promise<Job> {

@@ -229,7 +229,7 @@ pub fn join(home: &Path, url: &str, name: &str, kind: &str, setup: Option<&str>)
                 .to_string()
         }
         None => {
-            let (code, poll) = request_join(url, name, kind)?;
+            let (code, poll) = request_join(home, url, name, kind)?;
             eprintln!(
                 "Approve this Mac on one that's already on the queue: Launchbay there shows a\n\
                  notification and an Approve button. Check it shows {code}. Or run there:\n\n    \
@@ -241,10 +241,48 @@ pub fn join(home: &Path, url: &str, name: &str, kind: &str, setup: Option<&str>)
     joined(home, url, name, kind, token)
 }
 
-/// Asks the queue to let this Mac in: (the code to approve it by, the id to poll with).
-pub fn request_join(url: &str, name: &str, kind: &str) -> Result<(String, String)> {
+// ---- this Mac's key: what other Macs encrypt app keys to ----
+
+fn key_path(home: &Path) -> PathBuf {
+    home.join("runner-key")
+}
+
+/// This Mac's age identity (post-quantum hybrid: ML-KEM-768 with X25519), made the first time. The private half never leaves this file
+/// (mode 0600); the public half goes with the join, and is what an approving Mac encrypts to.
+pub fn identity(home: &Path) -> Result<age::pq::Identity> {
+    use age::secrecy::ExposeSecret;
+    let path = key_path(home);
+    if let Ok(text) = fs::read_to_string(&path) {
+        return text
+            .trim()
+            .parse()
+            .map_err(|e| anyhow::anyhow!("{}: not a key ({e})", path.display()));
+    }
+    let id = age::pq::Identity::generate();
+    fs::create_dir_all(home)?;
+    let mut f = fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .open(&path)?;
+    std::io::Write::write_all(&mut f, id.to_string().expose_secret().as_bytes())?;
+    Ok(id)
+}
+
+pub fn public_key(home: &Path) -> Result<String> {
+    Ok(identity(home)?.to_public().to_string())
+}
+
+/// Asks the queue to let this Mac in: (the code to approve it by, the id to poll with). A runner
+/// sends its public key with it, so the Mac that approves can send it app keys.
+pub fn request_join(home: &Path, url: &str, name: &str, kind: &str) -> Result<(String, String)> {
     let q = Queue::new(url, None);
-    let v = q.json("POST", "/join", Some(json!({ "name": name, "kind": kind })))?;
+    let pubkey = (kind == "runner").then(|| public_key(home)).transpose()?;
+    let v = q.json(
+        "POST",
+        "/join",
+        Some(json!({ "name": name, "kind": kind, "pubkey": pubkey })),
+    )?;
     let code = v["code"]
         .as_str()
         .context("no code in the queue's answer")?;
@@ -282,6 +320,105 @@ pub fn joined(home: &Path, url: &str, name: &str, kind: &str, token: String) -> 
     Ok(c)
 }
 
+// ---- app keys from one Mac to another, through the queue, readable only by the recipient ----
+
+/// Approves a waiting Mac by its code and, for each app in `send`, encrypts that app's keys
+/// (`transfer::collect`) for the key the Mac joined with and leaves them at the queue for it. The
+/// code ties the key to the join the person is looking at; nothing is sent unless asked.
+pub fn approve_and_send(
+    home: &Path,
+    code: &str,
+    send: &[PathBuf],
+    env: &BTreeMap<String, String>,
+) -> Result<Value> {
+    let (_, q) = Queue::open(home)?;
+    let v = q.json("POST", "/approve", Some(json!({ "code": code })))?;
+    let name = v["name"]
+        .as_str()
+        .context("no name in the queue's answer")?
+        .to_string();
+    let mut sent = Vec::new();
+    if !send.is_empty() {
+        let pubkey = v["pubkey"].as_str().with_context(|| {
+            format!("{name} joined without a key (an older Launchbay), so its keys can't be sent; it's approved")
+        })?;
+        let recipient: age::pq::Recipient = pubkey
+            .parse()
+            .map_err(|e| anyhow::anyhow!("{name}'s key isn't valid: {e}"))?;
+        for project in send {
+            let bundle = crate::transfer::collect(home, project, true, env)?;
+            let sealed =
+                age::encrypt(&recipient, &serde_json::to_vec(&bundle)?).context("encrypting")?;
+            use base64::Engine;
+            let data = base64::engine::general_purpose::STANDARD.encode(sealed);
+            q.json(
+                "POST",
+                &format!("/devices/{name}/parcels"),
+                Some(json!({ "app": bundle.app, "data": data })),
+            )?;
+            sent.push(bundle.app);
+        }
+    }
+    Ok(json!({ "name": name, "kind": v["kind"], "sent": sent }))
+}
+
+/// Collects the app keys other Macs sent this one and puts each in place in its checkout (cloning
+/// the app if needed). Returns whether any brought store credentials, which the daemon only reads
+/// at start.
+fn receive_parcels(home: &Path, cfg: &Config) -> Result<bool> {
+    let q = Queue::new(&cfg.url, Some(cfg.token.clone()));
+    let parcels = q.json("GET", "/parcels", None)?;
+    let parcels = parcels.as_array().cloned().unwrap_or_default();
+    if parcels.is_empty() {
+        return Ok(false);
+    }
+    let id = identity(home)?;
+    let user = PathBuf::from(std::env::var("HOME").context("HOME is not set")?);
+    let mut restart = false;
+    for p in parcels {
+        let from = p["sender"].as_str().unwrap_or("?").to_string();
+        let opened = (|| -> Result<crate::transfer::Imported> {
+            use base64::Engine;
+            let data = base64::engine::general_purpose::STANDARD
+                .decode(p["data"].as_str().unwrap_or_default())?;
+            let plain =
+                age::decrypt(&id, &data).map_err(|e| anyhow::anyhow!("can't open it: {e}"))?;
+            let bundle: crate::transfer::Bundle = serde_json::from_slice(&plain)?;
+            let key = normalize_key(&bundle.app);
+            let project = match apps(home).remove(&key) {
+                Some(p) => p,
+                None => {
+                    match find_checkouts(&search_dirs(), std::slice::from_ref(&key)).remove(&key) {
+                        Some(p) => p,
+                        None => clone_app(home, &key)?,
+                    }
+                }
+            };
+            // Sent on purpose by a Mac this one trusts: replace what's here.
+            let done = crate::transfer::install(home, &user, &project, &bundle, true)?;
+            add_app(home, &project)?;
+            eprintln!(
+                "runner: {} from {from}: {} files, {} secrets, {}{}",
+                bundle.app,
+                done.files.len(),
+                done.secrets.len(),
+                done.ios.join(", "),
+                if done.store.is_empty() {
+                    String::new()
+                } else {
+                    format!(", {}", done.store.join(", "))
+                },
+            );
+            Ok(done)
+        })();
+        match opened {
+            Ok(done) => restart |= done.store.iter().any(|s| s != "EAS login"),
+            Err(e) => eprintln!("runner: keys from {from} not put in place: {e:#}"),
+        }
+    }
+    Ok(restart)
+}
+
 // ---- for the runner app: a Mac set up and watched without the terminal ----
 
 /// A join the runner app started: `{status: "waiting", code, name, url}`, or `{status: "failed",
@@ -302,7 +439,7 @@ pub fn start_join(
         bail!("a Mac's name is lowercase letters, digits and -, up to 40");
     }
     let url = url.trim().trim_end_matches('/').to_string();
-    let (code, poll) = request_join(&url, name, "runner")?;
+    let (code, poll) = request_join(home, &url, name, "runner")?;
     *JOINING.lock().unwrap() =
         Some(json!({ "status": "waiting", "code": code, "name": name, "url": url }));
     let (home, name, code2) = (home.to_path_buf(), name.to_string(), code.clone());
@@ -537,12 +674,6 @@ pub fn leave(home: &Path) -> Result<String> {
     }
     fs::remove_file(config_path(home))?;
     Ok(c.name)
-}
-
-/// Lets a waiting Mac in by the code it shows.
-pub fn approve(home: &Path, code: &str) -> Result<Value> {
-    let (_, q) = Queue::open(home)?;
-    q.json("POST", "/approve", Some(json!({ "code": code })))
 }
 
 /// Re-reads the Macs waiting to join, for the app's banner.
@@ -1021,6 +1152,11 @@ pub async fn run(d: S) {
                 Err(e) => eprintln!("runner: {e}"),
             }
         }
+        let (h2, c2) = (home.clone(), cfg.clone());
+        if let Ok(Ok(true)) = tokio::task::spawn_blocking(move || receive_parcels(&h2, &c2)).await {
+            // Store keys arrived: Launchbay reads them at start.
+            let _ = tokio::task::spawn_blocking(crate::service::restart).await;
+        }
         let room = !paused(&home) && ["ios", "android"].iter().any(|l| d.lane_has_room(l));
         let claimed = if room {
             let (d2, c2) = (d.clone(), cfg.clone());
@@ -1389,6 +1525,41 @@ mod tests {
         // Not a full commit id: refused before anything runs.
         assert!(on_origin(&theirs.0, "HEAD").is_err());
         assert!(on_origin(&theirs.0, "--upload-pack=x").is_err());
+    }
+
+    #[test]
+    fn a_macs_key_is_private_to_it_and_opens_what_was_sealed_for_it() {
+        use std::os::unix::fs::PermissionsExt;
+        let home = crate::submit::tests::tempdir::Dir::new();
+        let first = public_key(&home.0).unwrap();
+        assert!(first.starts_with("age1pq1"));
+        assert_eq!(public_key(&home.0).unwrap(), first, "made once, then kept");
+        let mode = fs::metadata(key_path(&home.0))
+            .unwrap()
+            .permissions()
+            .mode()
+            & 0o777;
+        assert_eq!(mode, 0o600);
+
+        let recipient: age::pq::Recipient = first.parse().unwrap();
+        let sealed = age::encrypt(&recipient, b"the keystore").unwrap();
+        assert_eq!(
+            age::decrypt(&identity(&home.0).unwrap(), &sealed).unwrap(),
+            b"the keystore"
+        );
+        let other = crate::submit::tests::tempdir::Dir::new();
+        assert!(
+            age::decrypt(&identity(&other.0).unwrap(), &sealed).is_err(),
+            "another Mac's key can't open it"
+        );
+    }
+
+    #[test]
+    fn only_app_folders_are_apps() {
+        let d = crate::submit::tests::tempdir::Dir::new();
+        assert!(!looks_like_app(&d.0));
+        fs::write(d.0.join("eas.json"), "{}").unwrap();
+        assert!(looks_like_app(&d.0));
     }
 
     #[test]

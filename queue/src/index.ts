@@ -77,6 +77,11 @@ const JOIN_MS = 10 * 60_000;
 /** Per job; a build that prints more has its log cut there. */
 const MAX_LOG_BYTES = 8 * 1024 * 1024;
 const NAME = /^[a-z0-9][a-z0-9-]{0,39}$/;
+/** An age post-quantum recipient (ML-KEM-768 with X25519): the public half of a key that never leaves its Mac. */
+const PUBKEY = /^age1pq1[02-9ac-hj-np-z]{1000,3000}$/;
+/** How long an uncollected parcel waits, and how big one may be (an app's keys are kilobytes). */
+const PARCEL_MS = 10 * 60_000;
+const MAX_PARCEL = 4 * 1024 * 1024;
 
 class HttpError extends Error {
   public constructor(
@@ -173,10 +178,20 @@ export class Queue extends DurableObject<Env> {
           retry_of INTEGER);
         CREATE INDEX IF NOT EXISTS jobs_status ON jobs (status, id);
         CREATE TABLE IF NOT EXISTS apps (key TEXT PRIMARY KEY, added INTEGER NOT NULL);
+        CREATE TABLE IF NOT EXISTS parcels (
+          id INTEGER PRIMARY KEY AUTOINCREMENT, device TEXT NOT NULL, sender TEXT NOT NULL,
+          app TEXT, data TEXT NOT NULL, created INTEGER NOT NULL, expires INTEGER NOT NULL);
         CREATE TABLE IF NOT EXISTS logs (
           job_id INTEGER NOT NULL, seq INTEGER NOT NULL, text TEXT NOT NULL,
           PRIMARY KEY (job_id, seq));
       `);
+      // Added after the first deploy: each Mac's public key, sent with its join.
+      for (const table of ['devices', 'joins']) {
+        const cols = this.ctx.storage.sql.exec<{ name: string }>(`PRAGMA table_info(${table})`).toArray();
+        if (!cols.some((c) => c.name === 'pubkey')) {
+          this.ctx.storage.sql.exec(`ALTER TABLE ${table} ADD COLUMN pubkey TEXT`);
+        }
+      }
     });
   }
 
@@ -218,6 +233,8 @@ export class Queue extends DurableObject<Env> {
     if (m === 'GET' && a === 'joins' && !b) return this.pendingJoins();
     if (m === 'GET' && a === 'apps' && !b) return this.apps();
     if (m === 'PUT' && a === 'apps' && !b) return this.addApps(req);
+    if (m === 'POST' && a === 'devices' && b && c === 'parcels') return this.sendParcel(req, me, b);
+    if (m === 'GET' && a === 'parcels' && !b) return this.collectParcels(me);
     if (m === 'GET' && a === 'runners' && !b) return this.runners();
     if (m === 'DELETE' && a === 'devices' && b && !c) return this.revoke(b);
     if (a === 'jobs') {
@@ -299,8 +316,12 @@ export class Queue extends DurableObject<Env> {
 
   /** A new Mac asks in: it shows `code` to type on a joined Mac, and polls with `poll`. */
   private async join(req: Request): Promise<Response> {
-    const b = await body<{ name?: unknown; kind?: unknown }>(req);
+    const b = await body<{ name?: unknown; kind?: unknown; pubkey?: unknown }>(req);
     const { name, kind } = this.checkName(b.name, b.kind);
+    const pubkey = b.pubkey ?? null;
+    if (pubkey !== null && (typeof pubkey !== 'string' || !PUBKEY.test(pubkey))) {
+      throw new HttpError(400, 'pubkey must be an age post-quantum recipient (age1pq1...)');
+    }
     this.ctx.storage.sql.exec('DELETE FROM joins WHERE expires < ?', Date.now());
     if (this.sql('SELECT 1 FROM joins').length >= 5) throw new HttpError(429, 'too many joins waiting');
     if (this.sql('SELECT 1 FROM joins WHERE name = ?', name).length) {
@@ -310,12 +331,13 @@ export class Queue extends DurableObject<Env> {
     const poll = randomToken(24);
     const expires = Date.now() + JOIN_MS;
     this.ctx.storage.sql.exec(
-      'INSERT INTO joins (code, poll, name, kind, expires) VALUES (?, ?, ?, ?, ?)',
+      'INSERT INTO joins (code, poll, name, kind, expires, pubkey) VALUES (?, ?, ?, ?, ?, ?)',
       code,
       poll,
       name,
       kind,
       expires,
+      pubkey,
     );
     await this.schedule();
     return Response.json({ code, poll, expires });
@@ -361,19 +383,60 @@ export class Queue extends DurableObject<Env> {
   private async approve(req: Request): Promise<Response> {
     const b = await body<{ code?: unknown }>(req);
     const code = typeof b.code === 'string' ? b.code.trim().toUpperCase() : '';
-    const j = this.sql<{ name: string; kind: Kind; token: string | null; expires: number }>(
-      'SELECT name, kind, token, expires FROM joins WHERE code = ?',
+    const j = this.sql<{ name: string; kind: Kind; token: string | null; expires: number; pubkey: string | null }>(
+      'SELECT name, kind, token, expires, pubkey FROM joins WHERE code = ?',
       code,
     )[0];
     if (!j || j.expires < Date.now() || j.token) throw new HttpError(404, 'no join waiting with that code');
     const { name, kind } = this.checkName(j.name, j.kind);
     const token = await this.addDevice(name, kind);
+    // The key the joining Mac sent with this very code: what an approver may encrypt to.
+    this.ctx.storage.sql.exec('UPDATE devices SET pubkey = ? WHERE name = ?', j.pubkey, name);
     this.ctx.storage.sql.exec('UPDATE joins SET token = ? WHERE code = ?', token, code);
-    return Response.json({ name, kind });
+    return Response.json({ name, kind, pubkey: j.pubkey });
+  }
+
+  /**
+   * Ciphertext for one Mac, from another: an app's keys, encrypted on the sender for the
+   * recipient's public key, which the queue can't read. Held until collected, at most 10 minutes.
+   */
+  private async sendParcel(req: Request, me: Device, to: string): Promise<Response> {
+    const target = this.sql<{ pubkey: string | null }>('SELECT pubkey FROM devices WHERE name = ?', to)[0];
+    if (!target) throw new HttpError(404, `no device named ${to}`);
+    if (!target.pubkey) throw new HttpError(409, `${to} has no key to send to; it joined before keys existed`);
+    const b = await body<{ data?: unknown; app?: unknown }>(req);
+    if (typeof b.data !== 'string' || !b.data) throw new HttpError(400, 'data is the base64 ciphertext');
+    if (b.data.length > MAX_PARCEL) throw new HttpError(413, 'parcel too big (4 MB at most)');
+    const waiting = this.sql<{ n: number }>('SELECT COUNT(*) AS n FROM parcels WHERE device = ?', to)[0].n;
+    if (waiting >= 20) throw new HttpError(429, `${to} has 20 parcels waiting already`);
+    const id = this.sql<{ id: number }>(
+      'INSERT INTO parcels (device, sender, app, data, created, expires) VALUES (?, ?, ?, ?, ?, ?) RETURNING id',
+      to,
+      me.name,
+      typeof b.app === 'string' ? b.app : null,
+      b.data,
+      Date.now(),
+      Date.now() + PARCEL_MS,
+    )[0].id;
+    await this.schedule();
+    this.send(to, { type: 'parcel' });
+    return Response.json({ id, to }, { status: 201 });
+  }
+
+  /** This Mac's parcels, handed over once: they're gone from the queue as they're returned. */
+  private collectParcels(me: Device): Response {
+    const rows = this.sql<{ id: number; sender: string; app: string | null; data: string; created: number }>(
+      'SELECT id, sender, app, data, created FROM parcels WHERE device = ? AND expires > ? ORDER BY id',
+      me.name,
+      Date.now(),
+    );
+    this.ctx.storage.sql.exec('DELETE FROM parcels WHERE device = ?', me.name);
+    return Response.json(rows);
   }
 
   private revoke(name: string): Response {
     const gone = this.ctx.storage.sql.exec('DELETE FROM devices WHERE name = ?', name).rowsWritten;
+    this.ctx.storage.sql.exec('DELETE FROM parcels WHERE device = ?', name);
     if (!gone) throw new HttpError(404, `no device named ${name}`);
     for (const ws of this.ctx.getWebSockets(name)) ws.close(4001, 'revoked');
     return Response.json({ revoked: name });
@@ -588,7 +651,7 @@ export class Queue extends DurableObject<Env> {
   /** Wakes at the next lease or join to expire. */
   private async schedule(): Promise<void> {
     const next = this.sql<{ t: number | null }>(
-      "SELECT MIN(t) AS t FROM (SELECT lease_until AS t FROM jobs WHERE status = 'running' UNION ALL SELECT expires FROM joins)",
+      "SELECT MIN(t) AS t FROM (SELECT lease_until AS t FROM jobs WHERE status = 'running' UNION ALL SELECT expires FROM joins UNION ALL SELECT expires FROM parcels)",
     )[0].t;
     if (next === null) {
       await this.ctx.storage.deleteAlarm();
@@ -612,6 +675,7 @@ export class Queue extends DurableObject<Env> {
       );
     }
     this.ctx.storage.sql.exec('DELETE FROM joins WHERE expires <= ?', now);
+    this.ctx.storage.sql.exec('DELETE FROM parcels WHERE expires <= ?', now);
     this.offer();
     await this.schedule();
   }

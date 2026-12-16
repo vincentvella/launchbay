@@ -83,8 +83,14 @@ enum RunnerAction {
         #[arg(long, env = "LAUNCHBAY_QUEUE_SETUP_TOKEN", hide_env_values = true)]
         setup_token: Option<String>,
     },
-    /// Let a joining Mac in, by the code it shows
-    Approve { code: String },
+    /// Let a joining Mac in, by the code it shows; with --send, also send it an app's signing
+    /// keys, secrets and store credentials, encrypted so only that Mac can open them
+    Approve {
+        code: String,
+        /// An app's folder whose keys to send (repeat for more)
+        #[arg(long)]
+        send: Vec<PathBuf>,
+    },
     /// Take a Mac off the queue (revokes its token)
     Rm { name: String },
     /// Take this Mac off its queue
@@ -1221,18 +1227,26 @@ fn runner_cmd(action: RunnerAction) -> Result<()> {
             name,
             setup_token,
         } => runner_setup(&home, &url, name, setup_token),
-        RunnerAction::Approve { code } => {
-            let (_, q) = runner::Queue::open(&home)?;
-            let v = q.json(
-                "POST",
-                "/approve",
-                Some(serde_json::json!({ "code": code })),
-            )?;
+        RunnerAction::Approve { code, send } => {
+            // What the daemon uploads with, then this shell over it.
+            let mut env = service::installed_env();
+            env.extend(std::env::vars().filter(|(k, _)| k.starts_with("LAUNCHBAY_")));
+            let send = send
+                .iter()
+                .map(fs::canonicalize)
+                .collect::<std::io::Result<Vec<_>>>()?;
+            let v = runner::approve_and_send(&home, &code, &send, &env)?;
             println!(
                 "{} is on the queue ({})",
                 v["name"].as_str().unwrap_or("?"),
                 v["kind"].as_str().unwrap_or("?")
             );
+            for app in v["sent"].as_array().into_iter().flatten() {
+                println!(
+                    "  sent {}'s keys, encrypted for it",
+                    app.as_str().unwrap_or("?")
+                );
+            }
             Ok(())
         }
         RunnerAction::Rm { name } => {
