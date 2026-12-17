@@ -5,10 +5,12 @@ import { useEffect, useState } from 'react';
 import { Text, View } from 'react-native';
 
 import { Dashboard } from './src/components/Dashboard';
+import { ErrorScreen } from './src/components/ErrorScreen';
 import { JoinView } from './src/components/JoinView';
 import { SetUpDaemon } from './src/components/SetUpDaemon';
 import { WaitingView } from './src/components/WaitingView';
 import { useRunner } from './src/useRunner';
+import { useServiceVersion } from './src/useServiceVersion';
 
 function useNow(): number {
   const [now, setNow] = useState(() => Math.floor(Date.now() / 1000));
@@ -22,6 +24,7 @@ function useNow(): number {
 /** Launchbay Runner: a build Mac's own small window, set up and watched without the terminal. */
 export default function App() {
   const { connection, refresh, status, token } = useRunner();
+  const moving = useServiceVersion(status);
   const now = useNow();
 
   useEffect(() => {
@@ -31,10 +34,15 @@ export default function App() {
 
   const joining = status?.joining;
   return (
-    <View className="flex-1 bg-stone-50 dark:bg-stone-950">
+    <ErrorScreen>
+      <View className="flex-1 bg-stone-50 dark:bg-stone-950">
       {connection === 'connecting' ? (
         <View className="flex-1 items-center justify-center">
           <Text className="text-stone-500">Connecting…</Text>
+        </View>
+      ) : moving ? (
+        <View className="flex-1 items-center justify-center px-8">
+          <Text className="text-center text-stone-500">Restarting Launchbay&apos;s background service on {moving}…</Text>
         </View>
       ) : connection === 'down' || !token || !status ? (
         <SetUpDaemon />
@@ -45,6 +53,7 @@ export default function App() {
       ) : (
         <JoinView failed={joining?.status === 'failed' ? joining.error : null} onStarted={refresh} token={token} />
       )}
-    </View>
+      </View>
+    </ErrorScreen>
   );
 }

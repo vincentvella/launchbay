@@ -7,7 +7,7 @@ import { Button } from './Button';
 import { CheckRow } from './CheckRow';
 
 interface Props {
-  github: Readiness['github'];
+  github: NonNullable<Readiness['github']>;
   onError: (message: string) => void;
   token: string;
 }
