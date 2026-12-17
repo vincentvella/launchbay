@@ -2,6 +2,7 @@ import { useState } from 'react';
 import { Pressable, Text, View } from 'react-native';
 
 import type { PendingJoin } from '../api';
+import { AppPicker } from './AppPicker';
 import { Button } from './Button';
 
 interface Props {
@@ -20,9 +21,6 @@ export function JoinRequest({ apps, join, onApprove, onDismiss }: Props) {
   const [busy, setBusy] = useState(false);
   const runner = join.kind === 'runner';
 
-  function toggle(project: string): void {
-    setSend((s) => (s.includes(project) ? s.filter((p) => p !== project) : [...s, project]));
-  }
 
   async function approve(): Promise<void> {
     setBusy(true);
@@ -53,23 +51,7 @@ export function JoinRequest({ apps, join, onApprove, onDismiss }: Props) {
           <Text className="text-[12px] text-orange-900 dark:text-orange-200">
             Send signing keys, secrets and store keys for:
           </Text>
-          {apps.map((a) => {
-            const on = send.includes(a.project);
-            return (
-              <Pressable
-                accessibilityLabel={`Send ${a.name}'s keys`}
-                accessibilityRole="checkbox"
-                accessibilityState={{ checked: on }}
-                key={a.project}
-                onAccessibilityTap={() => toggle(a.project)}
-                onPress={() => toggle(a.project)}
-              >
-                <Text className="text-[13px] text-orange-950 dark:text-orange-100">
-                  {on ? '☑' : '☐'} {a.name}
-                </Text>
-              </Pressable>
-            );
-          })}
+          <AppPicker apps={apps} className="text-orange-950 dark:text-orange-100" onChange={setSend} picked={send} />
         </View>
       )}
     </View>

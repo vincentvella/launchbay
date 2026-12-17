@@ -57,11 +57,9 @@ export function ImportPanel({ dropped, onImported, token }: Props) {
   }
 
   return (
-    <Section title="Signing and secrets">
+    <Section title="Keys from a file">
       <Text className="text-[12px] text-stone-500 dark:text-stone-400">
-        They arrive by themselves when your laptop approves this Mac with the app ticked, encrypted so only this Mac
-        can open them. For a Mac approved without them: Launchbay on the laptop, Build Macs, Export, then drop the file
-        here or choose it.
+        If your laptop exported an app&apos;s keys to a file instead, drop it on this window or choose it.
       </Text>
       <View className="flex-row items-center gap-2">
         <Button label="Choose file…" onPress={choose} />
