@@ -444,9 +444,11 @@ export class Queue extends DurableObject<Env> {
 
   private runners(): Response {
     const now = Date.now();
-    const devices = this.sql<DeviceRow>(
-      "SELECT name, kind, caps, slots, version, last_seen FROM devices WHERE kind = 'runner' ORDER BY name",
-    ).map(toDevice);
+    // Each runner's public key, so a Mac on the queue can send it app keys after approval too.
+    const rows = this.sql<DeviceRow & { pubkey: string | null }>(
+      "SELECT name, kind, caps, slots, version, last_seen, pubkey FROM devices WHERE kind = 'runner' ORDER BY name",
+    );
+    const devices = rows.map((r) => ({ ...toDevice(r), pubkey: r.pubkey }));
     const running = this.sql<{ runner: string; id: number }>(
       "SELECT runner, id FROM jobs WHERE status = 'running'",
     );

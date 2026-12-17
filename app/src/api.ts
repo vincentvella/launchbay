@@ -192,6 +192,25 @@ export function approveJoin(token: string, code: string, send: string[] = []): P
   return request(token, 'POST', '/queue/approve', { code, send });
 }
 
+/** A build Mac on this Mac's queue (GET /queue/runners in src/daemon.rs). */
+export interface BuildMac {
+  /** Whether it joined with a key app keys can be encrypted to (Launchbay 0.3.2 or later). */
+  can_receive: boolean;
+  caps: string[];
+  name: string;
+  online: boolean;
+  version: string | null;
+}
+
+export function listBuildMacs(token: string): Promise<BuildMac[]> {
+  return request(token, 'GET', '/queue/runners');
+}
+
+/** Sends the apps' keys (their folders) to a build Mac already on the queue, encrypted for it alone. */
+export function sendKeys(token: string, name: string, send: string[]): Promise<{ sent: string[] }> {
+  return request(token, 'POST', '/queue/send', { name, send });
+}
+
 /** The apps whose keys this Mac could send a joining one. */
 export function listSendable(token: string): Promise<{ name: string; project: string }[]> {
   return request(token, 'GET', '/queue/sendable');

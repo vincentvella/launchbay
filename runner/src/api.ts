@@ -51,9 +51,15 @@ export interface RunnerStatus {
   version: string;
 }
 
+/** Something in the way of building an app on one platform (runner::issues in src/runner.rs). */
+export interface Issue {
+  code: string;
+  text: string;
+}
+
 export interface AppReadiness {
-  android: string[];
-  ios: string[];
+  android: Issue[];
+  ios: Issue[];
   key: string;
   path: string;
 }

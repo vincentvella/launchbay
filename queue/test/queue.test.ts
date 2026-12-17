@@ -268,6 +268,18 @@ describe('parcels: keys sent from one Mac to another, encrypted for the recipien
     expect(approved.pubkey).toBe(KEY);
   });
 
+  it('lists each runner with its key, so keys can be sent after approval too', async () => {
+    const { laptop } = await setUp();
+    await joinWithKey(laptop, 'mini', KEY);
+    await joinWithKey(laptop, 'old', undefined);
+    const runners = await json<{ name: string; pubkey: string | null }[]>(await call('/v1/runners', { token: laptop }));
+    const added = runners.filter((r) => r.name !== 'laptop');
+    expect(added.map((r) => [r.name, r.pubkey])).toEqual([
+      ['mini', KEY],
+      ['old', null],
+    ]);
+  });
+
   it('delivers a parcel once, to its recipient only', async () => {
     const { laptop, join } = await setUp();
     const { token: mini } = await joinWithKey(laptop, 'mini', KEY);

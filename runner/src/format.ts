@@ -13,11 +13,9 @@ export function appName(key: string | undefined): string {
 /** What a shared job builds, in a line: `caliburr · Android · v1.3.0`. */
 export function describeJob(job: SharedJob): string {
   const platform = job.needs.platform === 'ios' ? 'iOS' : 'Android';
-  const parts = [appName(job.spec.app), platform, job.spec.git_ref ?? ''];
-  if (job.spec.submit) {
-    parts.push('upload');
-  }
-  return parts.filter(Boolean).join(' · ');
+  const what = `${appName(job.spec.app)} for ${platform}`;
+  const at = job.spec.git_ref ? ` at ${job.spec.git_ref}` : '';
+  return `${what}${at}${job.spec.submit ? ', uploaded' : ''}`;
 }
 
 /** Seconds as `4m 05s`, or `42s`. */
@@ -37,13 +35,13 @@ export function updateText(update: RunnerStatus['update']): string {
     return '';
   }
   if (update.error) {
-    return ` · couldn't update: ${update.error}`;
+    return `Couldn't update: ${update.error}`;
   }
   if (update.installing) {
-    return ` · updating to ${update.latest}…`;
+    return `Updating to ${update.latest}…`;
   }
   if (update.waiting && update.latest) {
-    return ` · ${update.latest} installs once the build finishes`;
+    return `${update.latest} installs once the build finishes`;
   }
   return '';
 }

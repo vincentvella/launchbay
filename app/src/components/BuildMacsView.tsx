@@ -1,8 +1,9 @@
 import { useEffect, useState } from 'react';
 import { ScrollView, Text, View } from 'react-native';
 
-import type { Exported } from '../api';
-import { exportApp, listProjects, queueLink } from '../api';
+import type { BuildMac, Exported } from '../api';
+import { exportApp, listBuildMacs, listProjects, listSendable, queueLink } from '../api';
+import { BuildMacRow } from './BuildMacRow';
 import { Button } from './Button';
 
 interface Props {
@@ -16,10 +17,14 @@ export function BuildMacsView({ token }: Props) {
   const [busy, setBusy] = useState<string | null>(null);
   const [exported, setExported] = useState<{ project: string; result: Exported } | null>(null);
   const [error, setError] = useState<string | null>(null);
+  const [macs, setMacs] = useState<BuildMac[] | null>(null);
+  const [sendable, setSendable] = useState<{ name: string; project: string }[]>([]);
 
   useEffect(() => {
     queueLink(token).then(setQueue, () => setQueue(null));
     listProjects(token).then(setProjects, () => setProjects([]));
+    listBuildMacs(token).then(setMacs, () => setMacs([]));
+    listSendable(token).then(setSendable, () => setSendable([]));
   }, [token]);
 
   async function run(project: string): Promise<void> {
@@ -37,11 +42,19 @@ export function BuildMacsView({ token }: Props) {
 
   return (
     <ScrollView className="flex-1" contentContainerClassName="gap-4 p-6">
+      {macs && macs.length > 0 && (
+        <View className="max-w-[640px] gap-1">
+          <Text className="text-[15px] font-semibold text-stone-900 dark:text-stone-100">Your build Macs</Text>
+          {macs.map((m) => (
+            <BuildMacRow apps={sendable} key={m.name} mac={m} token={token} />
+          ))}
+        </View>
+      )}
       <Text className="text-[15px] font-semibold text-stone-900 dark:text-stone-100">Set up a build Mac</Text>
       <Text className="max-w-[640px] text-stone-600 dark:text-stone-400">
         On the build Mac, open Launchbay Runner. It asks for the queue&apos;s address, then shows a code; approve it
-        in the banner that appears here. Then give it each app&apos;s signing keys and secrets: export them below,
-        AirDrop the file, and drop it on Launchbay Runner&apos;s window with the passphrase.
+        in the card that appears here, ticking the apps whose keys it should get. To send keys later, use Send keys
+        above. Exporting to a file, below, is for a Mac that isn&apos;t on your queue.
       </Text>
       <View className="gap-1">
         <Text className="text-[11px] font-semibold uppercase tracking-wide text-stone-500">Queue address</Text>

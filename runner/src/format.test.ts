@@ -21,7 +21,7 @@ describe('format', () => {
       started: null,
       status: 'queued',
     };
-    expect(describeJob(job)).toBe('caliburr · Android · v1.3.0 · upload');
+    expect(describeJob(job)).toBe('caliburr for Android at v1.3.0, uploaded');
   });
 
   it('formats durations and log tails', () => {
@@ -34,7 +34,7 @@ describe('format', () => {
 it('says what the updater is doing, and nothing when up to date', () => {
   expect(updateText(null)).toBe('');
   expect(updateText({ current: '0.3.3', latest: '0.3.3' })).toBe('');
-  expect(updateText({ current: '0.3.2', installing: true, latest: '0.3.3' })).toBe(' · updating to 0.3.3…');
-  expect(updateText({ current: '0.3.2', latest: '0.3.3', waiting: 'for the build to finish' })).toBe(' · 0.3.3 installs once the build finishes');
-  expect(updateText({ current: '0.3.2', error: 'no network' })).toBe(" · couldn't update: no network");
+  expect(updateText({ current: '0.3.2', installing: true, latest: '0.3.3' })).toBe('Updating to 0.3.3…');
+  expect(updateText({ current: '0.3.2', latest: '0.3.3', waiting: 'for the build to finish' })).toBe('0.3.3 installs once the build finishes');
+  expect(updateText({ current: '0.3.2', error: 'no network' })).toBe("Couldn't update: no network");
 });

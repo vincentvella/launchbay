@@ -5,11 +5,12 @@ import { ScrollView, Text, View } from 'react-native';
 import type { QueueView, Readiness, RunnerStatus } from '../api';
 import { queueView, readiness as loadReadiness, setPaused } from '../api';
 import { updateText } from '../format';
+import { AppGrid } from './AppGrid';
 import { BuildingNow } from './BuildingNow';
 import { Button } from './Button';
-import { Checklist } from './Checklist';
 import { ImportPanel } from './ImportPanel';
 import { JobRows } from './JobRows';
+import { TodoList } from './TodoList';
 
 interface Props {
   now: number;
@@ -73,7 +74,11 @@ export function Dashboard({ now, onChanged, status, token }: Props) {
     };
   }, [token, check]);
 
-  const host = status.queue?.url.replace(/^https?:\/\//, '') ?? '';
+  const address = status.queue?.url.replace(/^https?:\/\//, '') ?? '';
+  // launchbay-queue.you.workers.dev reads as launchbay-queue; an address like 127.0.0.1:8787 stays whole.
+  const host = /^[\d.:]+$/.test(address) ? address : address.split('.')[0];
+  const arriving = ready?.missing.filter((m) => m.auto && !m.error).map((m) => m.key) ?? [];
+  const update = updateText(status.update);
   return (
     <DropTarget
       accepts={['files']}
@@ -87,28 +92,31 @@ export function Dashboard({ now, onChanged, status, token }: Props) {
         }
       }}
     >
-      <View className="flex-row items-center gap-3 px-4 py-3">
-        <View className="flex-1">
-          <Text className="text-[15px] font-semibold text-stone-900 dark:text-stone-100">{status.queue?.name}</Text>
-          <Text className="text-[11px] text-stone-500 dark:text-stone-400" numberOfLines={1}>
-            {queueError ? `can't reach ${host}` : `on ${host}`} · Launchbay {status.version}
-            {updateText(status.update)}
+      <View className="flex-row items-start gap-3 px-5 pb-4 pt-4">
+        <View className="flex-1 gap-1">
+          <Text className="text-[20px] font-semibold text-stone-900 dark:text-stone-100" numberOfLines={1}>
+            {status.queue?.name}
+          </Text>
+          <Text className={queueError ? 'text-[13px] text-red-700 dark:text-red-400' : status.paused ? 'text-[13px] text-stone-500' : 'text-[13px] text-green-700 dark:text-green-400'}>
+            {queueError ? `Can't reach ${host}` : status.paused ? `Paused, not taking builds from ${host}` : `Taking builds from ${host}`}
+          </Text>
+          <Text className="text-[12px] text-stone-500 dark:text-stone-400">
+            Launchbay {status.version}
+            {update ? `. ${update}` : ''}
           </Text>
         </View>
-        <Text className={status.paused ? 'text-stone-500' : 'text-green-700 dark:text-green-400'}>
-          ● {status.paused ? 'paused' : 'taking builds'}
-        </Text>
         <Button
           label={status.paused ? 'Take builds' : 'Pause'}
           onPress={() => setPaused(token, !status.paused).then(onChanged, onChanged)}
           primary={status.paused}
         />
       </View>
-      <ScrollView className="flex-1">
-        <BuildingNow building={status.building} now={now} token={token} />
-        <JobRows empty="Nothing waiting that this Mac can build." jobs={queue?.upcoming ?? []} title="Up next" />
-        <JobRows empty="No builds yet." jobs={queue?.recent ?? []} title="Recent" />
-        <Checklist onChanged={recheck} readiness={ready} token={token} />
+      <ScrollView className="flex-1 border-t border-stone-200 dark:border-stone-800">
+        <BuildingNow building={status.building} now={now} token={token} waiting={queue?.upcoming.length ?? 0} />
+        {ready && <AppGrid apps={ready.apps} arriving={arriving} />}
+        {ready && <TodoList onChanged={recheck} readiness={ready} token={token} />}
+        <JobRows jobs={queue?.upcoming ?? []} title="Up next" />
+        <JobRows jobs={queue?.recent ?? []} title="Recent" />
         <ImportPanel dropped={dropped} onImported={recheck} token={token} />
       </ScrollView>
     </DropTarget>

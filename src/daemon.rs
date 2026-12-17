@@ -139,6 +139,8 @@ pub async fn run(
         .route("/queue/joins", get(queue_joins))
         .route("/queue/approve", post(queue_approve))
         .route("/queue/sendable", get(queue_sendable))
+        .route("/queue/runners", get(queue_runners))
+        .route("/queue/send", post(queue_send))
         .route("/runner/status", get(runner_status))
         .route("/runner/readiness", get(runner_readiness))
         .route("/runner/join", post(runner_join))
@@ -717,6 +719,51 @@ async fn app_export(State(d): State<S>, Json(e): Json<AppExport>) -> ApiResult<J
     })
     .await
     .map(Json)
+}
+
+/// The build Macs on this Mac's queue: name, version, online, and the apps each can build.
+async fn queue_runners(State(d): State<S>) -> ApiResult<Json<Value>> {
+    let home = d.home.clone();
+    let v = blocking(move || {
+        let (_, q) = crate::runner::Queue::open(&home)?;
+        let runners = q.json("GET", "/runners", None)?;
+        Ok(json!(
+            runners
+                .as_array()
+                .into_iter()
+                .flatten()
+                .map(|r| json!({
+                    "name": r["name"],
+                    "version": r["version"],
+                    "online": r["online"],
+                    "caps": r["caps"],
+                    "can_receive": r["pubkey"].is_string(),
+                }))
+                .collect::<Vec<_>>()
+        ))
+    })
+    .await?;
+    Ok(Json(v))
+}
+
+#[derive(Deserialize)]
+struct SendKeys {
+    name: String,
+    send: Vec<String>,
+}
+
+/// Sends the ticked apps' keys to a build Mac already on the queue, encrypted for it alone.
+async fn queue_send(State(d): State<S>, Json(s): Json<SendKeys>) -> ApiResult<Json<Value>> {
+    let home = d.home.clone();
+    let sent = blocking(move || {
+        let env: std::collections::BTreeMap<String, String> = std::env::vars()
+            .filter(|(k, _)| k.starts_with("LAUNCHBAY_"))
+            .collect();
+        let send: Vec<PathBuf> = s.send.iter().map(PathBuf::from).collect();
+        crate::runner::send_keys(&home, &s.name, &send, &env)
+    })
+    .await?;
+    Ok(Json(json!({ "sent": sent })))
 }
 
 /// The apps whose keys this Mac could send a joining Mac: the apps it has built.

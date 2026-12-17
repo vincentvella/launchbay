@@ -337,29 +337,67 @@ pub fn approve_and_send(
         .as_str()
         .context("no name in the queue's answer")?
         .to_string();
-    let mut sent = Vec::new();
-    if !send.is_empty() {
+    let sent = if send.is_empty() {
+        Vec::new()
+    } else {
         let pubkey = v["pubkey"].as_str().with_context(|| {
             format!("{name} joined without a key (an older Launchbay), so its keys can't be sent; it's approved")
         })?;
-        let recipient: age::pq::Recipient = pubkey
-            .parse()
-            .map_err(|e| anyhow::anyhow!("{name}'s key isn't valid: {e}"))?;
-        for project in send {
-            let bundle = crate::transfer::collect(home, project, true, env)?;
-            let sealed =
-                age::encrypt(&recipient, &serde_json::to_vec(&bundle)?).context("encrypting")?;
-            use base64::Engine;
-            let data = base64::engine::general_purpose::STANDARD.encode(sealed);
-            q.json(
-                "POST",
-                &format!("/devices/{name}/parcels"),
-                Some(json!({ "app": bundle.app, "data": data })),
-            )?;
-            sent.push(bundle.app);
-        }
-    }
+        seal_and_send(&q, home, &name, pubkey, send, env)?
+    };
     Ok(json!({ "name": name, "kind": v["kind"], "sent": sent }))
+}
+
+/// Sends app keys to a Mac already on the queue, encrypted for the key it joined with (which the
+/// queue keeps from its approval).
+pub fn send_keys(
+    home: &Path,
+    name: &str,
+    send: &[PathBuf],
+    env: &BTreeMap<String, String>,
+) -> Result<Vec<String>> {
+    let (_, q) = Queue::open(home)?;
+    let runners = q.json("GET", "/runners", None)?;
+    let runner = runners
+        .as_array()
+        .into_iter()
+        .flatten()
+        .find(|r| r["name"] == name)
+        .with_context(|| format!("no build Mac named {name} on the queue"))?;
+    let pubkey = runner["pubkey"].as_str().with_context(|| {
+        format!("{name} joined with a Launchbay older than 0.3.2, so it has no key to send to: remove it and join again")
+    })?;
+    seal_and_send(&q, home, name, pubkey, send, env)
+}
+
+/// Encrypts each app's keys (`transfer::collect`) for `pubkey` and leaves them at the queue for
+/// `name`; returns the apps sent.
+fn seal_and_send(
+    q: &Queue,
+    home: &Path,
+    name: &str,
+    pubkey: &str,
+    send: &[PathBuf],
+    env: &BTreeMap<String, String>,
+) -> Result<Vec<String>> {
+    let recipient: age::pq::Recipient = pubkey
+        .parse()
+        .map_err(|e| anyhow::anyhow!("{name}'s key isn't valid: {e}"))?;
+    let mut sent = Vec::new();
+    for project in send {
+        let bundle = crate::transfer::collect(home, project, true, env)?;
+        let sealed =
+            age::encrypt(&recipient, &serde_json::to_vec(&bundle)?).context("encrypting")?;
+        use base64::Engine;
+        let data = base64::engine::general_purpose::STANDARD.encode(sealed);
+        q.json(
+            "POST",
+            &format!("/devices/{name}/parcels"),
+            Some(json!({ "app": bundle.app, "data": data })),
+        )?;
+        sent.push(bundle.app);
+    }
+    Ok(sent)
 }
 
 /// What collecting parcels changed: an app put in place (so the queue should hear what this Mac
@@ -605,8 +643,8 @@ pub fn readiness(home: &Path) -> Result<Value> {
             json!({
                 "key": key,
                 "path": path,
-                "ios": check(home, &path, "ios"),
-                "android": check(home, &path, "android"),
+                "ios": issue_list(home, &path, "ios"),
+                "android": issue_list(home, &path, "android"),
             })
         })
         .collect();
@@ -1077,12 +1115,32 @@ pub fn clone_hint(key: &str) -> String {
 /// Why this Mac can't build `project` for `platform`; empty when it can. Each line says what to
 /// do about it. Launchbay diagnoses here and never installs anything.
 pub fn check(home: &Path, project: &Path, platform: &str) -> Vec<String> {
+    issues(home, project, platform)
+        .into_iter()
+        .map(|(_, text)| text)
+        .collect()
+}
+
+fn issue_list(home: &Path, project: &Path, platform: &str) -> Vec<Value> {
+    issues(home, project, platform)
+        .into_iter()
+        .map(|(code, text)| json!({ "code": code, "text": text }))
+        .collect()
+}
+
+/// `check`'s problems, each with a code the runner app groups them by: `folder`, `remote`,
+/// `xcode`, `android_sdk`, `signing` (a certificate or keystore that comes with the app's keys)
+/// and `eas`.
+pub fn issues(home: &Path, project: &Path, platform: &str) -> Vec<(&'static str, String)> {
     let mut missing = Vec::new();
     if !project.is_dir() {
-        return vec![format!("{} doesn't exist", project.display())];
+        return vec![("folder", format!("{} doesn't exist", project.display()))];
     }
     if git(project, &["remote", "get-url", "origin"]).is_err() {
-        missing.push("its repo has no `origin` remote to fetch commits from".into());
+        missing.push((
+            "remote",
+            "its repo has no `origin` remote to fetch commits from".into(),
+        ));
     }
     match platform {
         "ios" => {
@@ -1092,7 +1150,7 @@ pub fn check(home: &Path, project: &Path, platform: &str) -> Vec<String> {
                 .map(|o| !o.status.success())
                 .unwrap_or(true)
             {
-                missing.push("no Xcode (`xcrun --find xcodebuild` fails)".into());
+                missing.push(("xcode", "no Xcode (`xcrun --find xcodebuild` fails)".into()));
             }
             let ids = Command::new("security")
                 .args(["find-identity", "-v", "-p", "codesigning"])
@@ -1100,9 +1158,10 @@ pub fn check(home: &Path, project: &Path, platform: &str) -> Vec<String> {
                 .map(|o| String::from_utf8_lossy(&o.stdout).into_owned())
                 .unwrap_or_default();
             if !ids.contains("Distribution") {
-                missing.push(
+                missing.push((
+                    "signing",
                     "no Apple Distribution certificate in the keychain (`appsign install`)".into(),
-                );
+                ));
             }
         }
         _ => {
@@ -1110,13 +1169,17 @@ pub fn check(home: &Path, project: &Path, platform: &str) -> Vec<String> {
                 .or_else(|| std::env::var_os("ANDROID_SDK_ROOT"))
                 .map(PathBuf::from);
             if !sdk.is_some_and(|s| s.is_dir()) {
-                missing.push("no Android SDK (`ANDROID_HOME` unset or missing)".into());
+                missing.push((
+                    "android_sdk",
+                    "no Android SDK (`ANDROID_HOME` unset or missing)".into(),
+                ));
             }
             if !android_keystore(project) {
-                missing.push(
+                missing.push((
+                    "signing",
                     "no upload keystore: credentials.json's android.keystore.keystorePath, or LAUNCHBAY_ANDROID_KEYSTORE, copied from a Mac that has it"
                         .into(),
-                );
+                ));
             }
         }
     }
@@ -1125,9 +1188,10 @@ pub fn check(home: &Path, project: &Path, platform: &str) -> Vec<String> {
         .map(|n| n.iter().any(|n| n == "EXPO_TOKEN"))
         .unwrap_or(false);
     if linked && !has_token && !expo_logged_in() {
-        missing.push(
+        missing.push((
+            "eas",
             "not logged in to EAS (`eas login`, or `launchbay secret set EXPO_TOKEN`)".into(),
-        );
+        ));
     }
     missing
 }
