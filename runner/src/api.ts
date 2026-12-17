@@ -63,7 +63,8 @@ export interface Readiness {
   apps: AppReadiness[];
   /** Apps on the queue this Mac doesn't build: suggestions, adopted only by the person's click. */
   missing: { auto: boolean; clone: string; error: string | null; key: string; path: string | null }[];
-  github: {
+  /** Absent from a service older than 0.3.3. */
+  github?: {
     gh: boolean;
     login: string | null;
     signing_in: { Err: string } | { Ok: { code: string; url: string } } | null;

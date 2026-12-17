@@ -90,7 +90,7 @@ export function Checklist({ onChanged, readiness, token }: Props) {
         label="Build tools (bun, node, CocoaPods, GitHub CLI)"
         ok={!missingTools.length}
       />
-      <GitHubRow github={readiness.github} onError={setError} token={token} />
+      {readiness.github && <GitHubRow github={readiness.github} onError={setError} token={token} />}
       <CheckRow
         detail={toolchain.android_sdk ? undefined : 'Install Android Studio and run its setup, which downloads the SDK'}
         label="Android SDK"
