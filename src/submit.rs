@@ -55,6 +55,12 @@ pub fn run(a: SubmitArgs) -> Result<()> {
                     println!("warning: uploaded, but couldn't set What to Test: {e:#}");
                 }
             }
+            let groups = testflight_group_names(&a.project, &profile["ios"]);
+            if !groups.is_empty()
+                && let Err(e) = testflight_groups(&a, &profile["ios"], ASC_API, &groups)
+            {
+                println!("warning: uploaded, but couldn't add it to every TestFlight group: {e:#}");
+            }
             Ok(())
         }
         _ => android(&a, &profile["android"], PLAY_API),
@@ -274,10 +280,9 @@ fn ipa_versions(ipa: &Path) -> Result<(String, String)> {
     Ok((get("CFBundleVersion")?, get("CFBundleShortVersionString")?))
 }
 
-/// Sets What to Test on the uploaded build for one language, creating the localization if needed.
-fn testflight_notes(a: &SubmitArgs, p: &Value, api: &str, lang: &str, text: &str) -> Result<()> {
+/// The uploaded build's App Store Connect id and its (version, build number).
+fn uploaded_build(a: &SubmitArgs, asc: &Asc) -> Result<(String, String, String)> {
     let (build_number, version) = ipa_versions(&a.path)?;
-    let asc = Asc::connect(&a.project, p, api)?;
     let query = format!(
         "/v1/builds?filter%5Bapp%5D={}&filter%5Bversion%5D={build_number}&filter%5BpreReleaseVersion.version%5D={version}&limit=1",
         asc.app
@@ -301,6 +306,13 @@ fn testflight_notes(a: &SubmitArgs, p: &Value, api: &str, lang: &str, text: &str
     let build = build.with_context(|| {
         format!("build {version} ({build_number}) isn't on App Store Connect yet")
     })?;
+    Ok((build, version, build_number))
+}
+
+/// Sets What to Test on the uploaded build for one language, creating the localization if needed.
+fn testflight_notes(a: &SubmitArgs, p: &Value, api: &str, lang: &str, text: &str) -> Result<()> {
+    let asc = Asc::connect(&a.project, p, api)?;
+    let (build, version, build_number) = uploaded_build(a, &asc)?;
     println!("==> What to Test ({lang}) for build {version} ({build_number})");
     let locs = asc.get(
         &format!("/v1/builds/{build}/betaBuildLocalizations"),
@@ -328,6 +340,105 @@ fn testflight_notes(a: &SubmitArgs, p: &Value, api: &str, lang: &str, text: &str
             "setting What to Test",
         )?,
     };
+    Ok(())
+}
+
+/// The TestFlight groups every upload of this app goes to, by name: app.json's top-level
+/// `launchbay.testflightGroups` (beside `expo`, which EAS ignores -- eas.json refuses keys it
+/// doesn't know), and the submit profile's `ios.testflightGroups` for a launchbay.toml app.
+pub(crate) fn testflight_group_names(project: &Path, p: &Value) -> Vec<String> {
+    let app_json: Value = fs::read_to_string(project.join("app.json"))
+        .ok()
+        .and_then(|t| serde_json::from_str(&t).ok())
+        .unwrap_or_default();
+    let mut names = Vec::new();
+    for v in [
+        &app_json["launchbay"]["testflightGroups"],
+        &p["testflightGroups"],
+    ] {
+        match v {
+            Value::String(name) => names.push(name.clone()),
+            Value::Array(list) => {
+                names.extend(list.iter().filter_map(|n| n.as_str().map(String::from)))
+            }
+            _ => {}
+        }
+    }
+    names.dedup();
+    names
+}
+
+/// Adds the uploaded build to each TestFlight group named in `groups`. An external group's
+/// testers only get a build Apple has reviewed, so the build is also sent to Beta App Review
+/// (once) when any group is external.
+fn testflight_groups(a: &SubmitArgs, p: &Value, api: &str, groups: &[String]) -> Result<()> {
+    let asc = Asc::connect(&a.project, p, api)?;
+    let (build, version, build_number) = uploaded_build(a, &asc)?;
+    let all = asc.get(
+        &format!(
+            "/v1/betaGroups?filter%5Bapp%5D={}&limit=200&fields%5BbetaGroups%5D=name,isInternalGroup",
+            asc.app
+        ),
+        "listing the app's TestFlight groups",
+    )?;
+    let all: Vec<&Value> = all["data"].as_array().into_iter().flatten().collect();
+    let mut external = false;
+    let mut failed = Vec::new();
+    for name in groups {
+        let Some(group) = all
+            .iter()
+            .find(|g| g["attributes"]["name"] == name.as_str())
+        else {
+            let have: Vec<&str> = all
+                .iter()
+                .filter_map(|g| g["attributes"]["name"].as_str())
+                .collect();
+            failed.push(format!(
+                "no TestFlight group named {name:?}; this app has {}",
+                have.join(", ")
+            ));
+            continue;
+        };
+        let id = group["id"].as_str().unwrap_or_default();
+        let added = write_hint(asc.post(
+            &format!("/v1/betaGroups/{id}/relationships/builds"),
+            json!({ "data": [{ "type": "builds", "id": build }] }),
+            &format!("adding the build to {name}"),
+        ));
+        match added {
+            Ok(_) => {
+                let internal = group["attributes"]["isInternalGroup"]
+                    .as_bool()
+                    .unwrap_or(true);
+                external |= !internal;
+                println!(
+                    "==> build {version} ({build_number}) added to TestFlight group {name}{}",
+                    if internal { "" } else { " (external)" }
+                );
+            }
+            Err(e) => failed.push(format!("{e:#}")),
+        }
+    }
+    if external {
+        let submission = asc.get(
+            &format!("/v1/builds/{build}/betaAppReviewSubmission"),
+            "checking for a Beta App Review submission",
+        )?;
+        if submission["data"].is_null() {
+            write_hint(asc.post(
+                "/v1/betaAppReviewSubmissions",
+                json!({ "data": {
+                    "type": "betaAppReviewSubmissions",
+                    "relationships": { "build": { "data": { "type": "builds", "id": build } } },
+                } }),
+                "sending the build to Beta App Review",
+            ))?;
+            println!("==> sent to Beta App Review: external testers get it once Apple approves it");
+        }
+    }
+    if !failed.is_empty() {
+        bail!("{}", failed.join("\n"));
+    }
     Ok(())
 }
 
@@ -1380,6 +1491,26 @@ pub(crate) mod tests {
                     ("GET", p) if p.starts_with("/v1/builds?filter%5Bapp%5D=123&filter%5Bversion%5D=12&filter%5BpreReleaseVersion.version%5D=1.2.0") => {
                         reply(StatusCode::OK, json!({ "data": [{ "id": "b12" }] }))
                     }
+                    ("GET", p) if p.starts_with("/v1/betaGroups?filter%5Bapp%5D=123&") => reply(
+                        StatusCode::OK,
+                        json!({ "data": [
+                            { "id": "g-in", "attributes": { "name": "Friends", "isInternalGroup": true } },
+                            { "id": "g-ext", "attributes": { "name": "Public", "isInternalGroup": false } },
+                        ] }),
+                    ),
+                    ("POST", p) if p.starts_with("/v1/betaGroups/g-") && p.ends_with("/relationships/builds") => {
+                        let v: Value = serde_json::from_slice(&body).unwrap();
+                        assert_eq!(v["data"], json!([{ "type": "builds", "id": "b12" }]));
+                        reply(StatusCode::NO_CONTENT, Value::Null)
+                    }
+                    ("GET", "/v1/builds/b12/betaAppReviewSubmission") => {
+                        reply(StatusCode::OK, json!({ "data": null }))
+                    }
+                    ("POST", "/v1/betaAppReviewSubmissions") => {
+                        let v: Value = serde_json::from_slice(&body).unwrap();
+                        assert_eq!(v["data"]["relationships"]["build"]["data"]["id"], "b12");
+                        reply(StatusCode::CREATED, v)
+                    }
                     ("GET", "/v1/builds/b12/betaBuildLocalizations") => reply(
                         StatusCode::OK,
                         json!({ "data": [{ "id": "bl-de", "attributes": { "locale": "de-DE" } }] }),
@@ -1699,6 +1830,103 @@ pub(crate) mod tests {
         testflight_notes(&a, &p, &base, "en-US", "Try pairing").unwrap();
         let calls = calls.lock().unwrap();
         assert_eq!(calls.last().unwrap(), "POST /v1/betaBuildLocalizations");
+    }
+
+    /// An .ipa whose Info.plist says version 1.2.0, build 12, and SubmitArgs for it.
+    #[cfg(target_os = "macos")]
+    fn ipa_args(dir: &Path) -> SubmitArgs {
+        let app = dir.join("Payload/App.app");
+        fs::create_dir_all(&app).unwrap();
+        fs::write(
+            app.join("Info.plist"),
+            r#"<?xml version="1.0" encoding="UTF-8"?><plist version="1.0"><dict>
+            <key>CFBundleVersion</key><string>12</string>
+            <key>CFBundleShortVersionString</key><string>1.2.0</string></dict></plist>"#,
+        )
+        .unwrap();
+        assert!(
+            Command::new("zip")
+                .args(["-qr", "App.ipa", "Payload"])
+                .current_dir(dir)
+                .status()
+                .unwrap()
+                .success()
+        );
+        SubmitArgs {
+            path: dir.join("App.ipa"),
+            profile: "production".into(),
+            project: dir.to_path_buf(),
+            notes: None,
+            launch_test: false,
+            source: None,
+        }
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn testflight_groups_add_the_build_and_send_it_to_beta_review_for_an_external_group() {
+        let (base, calls, _rt) = fake_play(false, false);
+        let (dir, p) = asc_fixture();
+        let a = ipa_args(&dir.0);
+        let groups = vec![
+            "Friends".to_string(),
+            "Public".to_string(),
+            "Nope".to_string(),
+        ];
+        let err = testflight_groups(&a, &p, &base, &groups)
+            .unwrap_err()
+            .to_string();
+        // A group that doesn't exist is named, with the ones that do, and doesn't stop the rest.
+        assert!(err.contains("no TestFlight group named \"Nope\""), "{err}");
+        assert!(err.contains("Friends, Public"), "{err}");
+        let calls = calls.lock().unwrap();
+        let posts: Vec<&str> = calls
+            .iter()
+            .filter(|c| c.starts_with("POST"))
+            .map(|c| c.as_str())
+            .collect();
+        assert_eq!(
+            posts,
+            [
+                "POST /v1/betaGroups/g-in/relationships/builds",
+                "POST /v1/betaGroups/g-ext/relationships/builds",
+                "POST /v1/betaAppReviewSubmissions",
+            ]
+        );
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn testflight_groups_internal_only_needs_no_beta_review() {
+        let (base, calls, _rt) = fake_play(false, false);
+        let (dir, p) = asc_fixture();
+        let a = ipa_args(&dir.0);
+        testflight_groups(&a, &p, &base, &["Friends".to_string()]).unwrap();
+        let calls = calls.lock().unwrap();
+        assert!(
+            !calls.iter().any(|c| c.contains("betaAppReview")),
+            "{calls:?}"
+        );
+    }
+
+    #[test]
+    fn testflight_groups_come_from_app_json_and_a_launchbay_toml_profile() {
+        let dir = crate::submit::tests::tempdir::Dir::new();
+        fs::write(
+            dir.0.join("app.json"),
+            r#"{"expo": {"name": "x"}, "launchbay": {"testflightGroups": ["Friends", "Family"]}}"#,
+        )
+        .unwrap();
+        assert_eq!(
+            testflight_group_names(&dir.0, &json!({})),
+            ["Friends", "Family"]
+        );
+        assert_eq!(
+            testflight_group_names(&dir.0, &json!({ "testflightGroups": "Beta" })),
+            ["Friends", "Family", "Beta"]
+        );
+        let none = crate::submit::tests::tempdir::Dir::new();
+        assert!(testflight_group_names(&none.0, &json!({})).is_empty());
     }
 
     #[test]
