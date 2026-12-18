@@ -1,4 +1,5 @@
 import type { RunnerStatus, SharedJob } from './api';
+import type { JsUpdate } from './useJsUpdate';
 
 /** `github.com/vincentvella/caliburr#apps/x` → `caliburr` (or `x` for a monorepo app). */
 export function appName(key: string | undefined): string {
@@ -44,4 +45,16 @@ export function updateText(update: RunnerStatus['update']): string {
     return `${update.latest} installs once the build finishes`;
   }
   return '';
+}
+
+/** The JavaScript update running, and one waiting for the window to reopen; empty when neither. */
+export function jsUpdateText({ running, staged }: JsUpdate): string {
+  const parts = [];
+  if (running) {
+    parts.push(`JavaScript update ${running.id}`);
+  }
+  if (staged) {
+    parts.push(`update ${staged.id} ready: reopen this window to use it`);
+  }
+  return parts.join('. ');
 }

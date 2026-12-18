@@ -77,6 +77,15 @@ Launchbay Runner keeps itself up to date: every six hours it looks for a newer r
 between builds downloads it, checks it's signed by the same Developer ID team and notarized, swaps
 it in and restarts (`launchbay update` does it now).
 
+Changes to the Runner's window that are only JavaScript arrive faster, as a
+[JavaScript update](https://basaltjs.dev/docs/reference/updates): the Runner
+checks when its window opens, downloads one signed with the Runner's own key,
+and runs it the next time the window opens (the header says when one is
+waiting). It's checked again on every launch, and one that fails to start is
+dropped for the version the Runner shipped with. They're published with
+`scripts/publish-runner-update.sh --publish`, to the `runner-js-updates`
+pre-release; anything native still needs a release.
+
 For a Mac approved without an app's keys: on the laptop, **Build Macs**, **Export** next to the
 app writes one encrypted file and shows its passphrase once; drop it on the Runner's window (or
 **Choose file…**) and type the passphrase.

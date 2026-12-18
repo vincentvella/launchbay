@@ -15,6 +15,10 @@
     ],
     "resources": {
       "bin/launchbay": "../target/release/launchbay"
+    },
+    "updates": {
+      "url": "https://github.com/vincentvella/launchbay/releases/download/runner-js-updates",
+      "publicKey": "kROg+UvjFaDFI7UeTuj8J0MVp353gCeLb4AVAUqYNAA="
     }
   }
 }
