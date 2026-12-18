@@ -9,6 +9,7 @@ import { ErrorScreen } from './src/components/ErrorScreen';
 import { JoinView } from './src/components/JoinView';
 import { SetUpDaemon } from './src/components/SetUpDaemon';
 import { WaitingView } from './src/components/WaitingView';
+import { useJsUpdate } from './src/useJsUpdate';
 import { useRunner } from './src/useRunner';
 import { useServiceVersion } from './src/useServiceVersion';
 
@@ -25,6 +26,7 @@ function useNow(): number {
 export default function App() {
   const { connection, refresh, status, token } = useRunner();
   const moving = useServiceVersion(status);
+  const jsUpdate = useJsUpdate();
   const now = useNow();
 
   useEffect(() => {
@@ -47,7 +49,7 @@ export default function App() {
       ) : connection === 'down' || !token || !status ? (
         <SetUpDaemon />
       ) : status.queue ? (
-        <Dashboard now={now} onChanged={refresh} status={status} token={token} />
+        <Dashboard jsUpdate={jsUpdate} now={now} onChanged={refresh} status={status} token={token} />
       ) : joining?.status === 'waiting' ? (
         <WaitingView code={joining.code} />
       ) : (

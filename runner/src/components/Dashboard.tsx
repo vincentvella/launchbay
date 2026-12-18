@@ -4,7 +4,8 @@ import { ScrollView, Text, View } from 'react-native';
 
 import type { QueueView, Readiness, RunnerStatus } from '../api';
 import { queueView, readiness as loadReadiness, setPaused } from '../api';
-import { updateText } from '../format';
+import { jsUpdateText, updateText } from '../format';
+import type { JsUpdate } from '../useJsUpdate';
 import { AppGrid } from './AppGrid';
 import { BuildingNow } from './BuildingNow';
 import { Button } from './Button';
@@ -13,6 +14,7 @@ import { JobRows } from './JobRows';
 import { TodoList } from './TodoList';
 
 interface Props {
+  jsUpdate: JsUpdate;
   now: number;
   onChanged: () => void;
   status: RunnerStatus;
@@ -23,7 +25,7 @@ const QUEUE_MS = 5000;
 const READINESS_MS = 30000;
 
 /** This Mac on the queue: whether it takes builds, what it's building, what's next, what it lacks. */
-export function Dashboard({ now, onChanged, status, token }: Props) {
+export function Dashboard({ jsUpdate, now, onChanged, status, token }: Props) {
   const [queue, setQueue] = useState<QueueView | null>(null);
   const [queueError, setQueueError] = useState<string | null>(null);
   const [ready, setReady] = useState<Readiness | null>(null);
@@ -78,7 +80,7 @@ export function Dashboard({ now, onChanged, status, token }: Props) {
   // launchbay-queue.you.workers.dev reads as launchbay-queue; an address like 127.0.0.1:8787 stays whole.
   const host = /^[\d.:]+$/.test(address) ? address : address.split('.')[0];
   const arriving = ready?.missing.filter((m) => m.auto && !m.error).map((m) => m.key) ?? [];
-  const update = updateText(status.update);
+  const update = [updateText(status.update), jsUpdateText(jsUpdate)].filter(Boolean).join('. ');
   return (
     <DropTarget
       accepts={['files']}

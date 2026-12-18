@@ -4,9 +4,10 @@
     "": {
       "name": "runner",
       "dependencies": {
-        "basalt-appkit": "^0.2.16",
-        "basalt-core": "^0.2.16",
-        "basalt-subprocess": "0.2.16",
+        "basalt-appkit": "0.2.17",
+        "basalt-core": "0.2.17",
+        "basalt-subprocess": "0.2.17",
+        "basalt-updates": "0.2.17",
         "expo": "~58.0.26",
         "expo-status-bar": "~58.0.5",
         "react": "19.3.0",
@@ -583,11 +584,13 @@
 
     "balanced-match": ["balanced-match@1.0.2", "", {}, "sha512-3oSeUO0TMV67hN1AmbXsK4yaqU7tjiHlbxRDZOpH0KW9+CeX4bRAaX0Anxt0tx2MrpRpWwQaPwIlISEJhYU5Pw=="],
 
-    "basalt-appkit": ["basalt-appkit@0.2.16", "", { "dependencies": { "basalt-core": "0.2.16" }, "peerDependencies": { "react": "*", "react-native": "*" } }, "sha512-wDrwlGMeIY3OIffnKrZIp/JnwacgquTxwHUmValNld2QmsdFuOi4ojCIdPOcm9SD7DwrVhBJL5sK9PgcGZZl0A=="],
+    "basalt-appkit": ["basalt-appkit@0.2.17", "", { "dependencies": { "basalt-core": "0.2.17" }, "peerDependencies": { "react": "*", "react-native": "*" } }, "sha512-eWMiN0uK7HL+lM0KDfafnmfPysADS84TCBx3xvptGDBOPLLzGwN/tgRLXZdtqlyF5vqRQX1MjBpAIcaJSIEFcA=="],
 
-    "basalt-core": ["basalt-core@0.2.16", "", { "dependencies": { "@babel/runtime": "^7.25.0" }, "peerDependencies": { "react": "*", "react-native": "*" }, "bin": { "basalt": "dist/cli/basalt.js", "basalt-core": "dist/cli/basalt.js", "basalt-bundle": "dist/cli/bundle-cli.js" } }, "sha512-/9S1N8HlI5ZcOr+RO4U1YcUDNubQ9Su1DJ56CAB6nwwN9WSWTNWuRnoxiMRcHG/S96uxh5Ga0inJ9IuxasMzNA=="],
+    "basalt-core": ["basalt-core@0.2.17", "", { "dependencies": { "@babel/runtime": "^7.25.0" }, "peerDependencies": { "react": "*", "react-native": "*" }, "bin": { "basalt": "dist/cli/basalt.js", "basalt-core": "dist/cli/basalt.js", "basalt-bundle": "dist/cli/bundle-cli.js" } }, "sha512-KdRmDHFw7POS2aaULPwiz3SUliDPKIK7vw/gWTdPBh+5tV8cMvuJnvHuz2CG9scSW/4vaT3KsuEqIFMuDoI3+w=="],
 
-    "basalt-subprocess": ["basalt-subprocess@0.2.16", "", { "dependencies": { "basalt-core": "0.2.16" }, "peerDependencies": { "react": "*", "react-native": "*" } }, "sha512-nDsmBeF4yWfd3ZAKZdQl6bFlocL7e0D2NOet0XIkRCAh1ch3+TntSUnpbIGnyEyh0ixRBNrRWHE+yhJGUZPcFg=="],
+    "basalt-subprocess": ["basalt-subprocess@0.2.17", "", { "dependencies": { "basalt-core": "0.2.17" }, "peerDependencies": { "react": "*", "react-native": "*" } }, "sha512-kCzEhTxVgETd5vHguz2tbakran+OSLAAwa3VXCsBHVwouxtGm3p1wa0lAYu3gb1t1AYIl+4mwMyw6I4YvxCzXg=="],
+
+    "basalt-updates": ["basalt-updates@0.2.17", "", { "dependencies": { "basalt-core": "0.2.17" }, "peerDependencies": { "react": "*", "react-native": "*" } }, "sha512-Dxh6V2ueYbn5ZRF6JC2oBxv2kG88i21RyT97IxZvd/p1K/gKHuy1qKdFrlD0e3bfvh4CE/4XzsUvYjGOcM/aXg=="],
 
     "base64-js": ["base64-js@1.5.1", "", {}, "sha512-AKpaYlHn8t4SVbOHCy+b5+KKgvR4vrsD8vbvrbiQJps7fKDTkjkDry6ji0rUJjC0kzbNePLwzxq8iypo41qeWA=="],
 
