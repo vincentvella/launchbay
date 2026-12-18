@@ -93,6 +93,7 @@ Chosen with `--profile` on `submit` and `promote` (default `production`), and us
 | `ios.ascApiKeyPath` | The key's `.p8`, relative to the app. Without it, `~/.appstoreconnect/private_keys/AuthKey_ID.p8`. |
 | `ios.ascAppId` | The app's Apple ID. Saves a lookup by bundle id. |
 | `ios.appleTeamId` | Team for signing, when the keychain has more than one. |
+| `ios.testflightGroups` | TestFlight groups each upload is added to, in a `launchbay.toml` profile. With `eas.json`, which refuses keys EAS doesn't know, use app.json's `launchbay.testflightGroups` (below). |
 | `android.serviceAccountKeyPath` | Google Play service account JSON, relative to the app. |
 | `android.track` | Track uploads go to, default `internal`. |
 | `android.releaseStatus` | `completed`, `inProgress`, `draft` or `halted`. |
@@ -155,6 +156,24 @@ Android builds sign with the upload key from the app's `credentials.json`, the l
 
 Keep it out of git. Without it, the `LAUNCHBAY_ANDROID_*` variables above are used, and without
 those, the project's own release config.
+
+## TestFlight groups
+
+Each iOS upload can go straight to TestFlight groups, by name, once Apple has processed it:
+
+```json
+{
+  "expo": { "name": "Hintbit" },
+  "launchbay": { "testflightGroups": ["Friends"] }
+}
+```
+
+In app.json, beside `expo` rather than inside it, so EAS ignores it and it isn't built into the
+app. A `launchbay.toml` app can set `ios.testflightGroups` in its submit profile instead; both
+are used. A group name that doesn't exist is reported with the app's real ones, and doesn't
+stop the others. Adding to an **external** group also sends the build to Beta App Review once,
+because external testers only get a build Apple has approved; that needs the app's Beta App
+Review details (contact, sign-in) filled in App Store Connect once.
 
 ## launchbay.json
 
