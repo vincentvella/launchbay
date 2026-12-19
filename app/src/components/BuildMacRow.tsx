@@ -2,7 +2,7 @@ import { useState } from 'react';
 import { Text, View } from 'react-native';
 
 import type { BuildMac } from '../api';
-import { sendKeys } from '../api';
+import { sendKeys, updateBuildMac } from '../api';
 import { AppPicker } from './AppPicker';
 import { Button } from './Button';
 
@@ -18,6 +18,19 @@ export function BuildMacRow({ apps, mac, token }: Props) {
   const [picked, setPicked] = useState<string[]>([]);
   const [busy, setBusy] = useState(false);
   const [result, setResult] = useState<{ error: boolean; text: string } | null>(null);
+
+  async function update(): Promise<void> {
+    setBusy(true);
+    setResult(null);
+    try {
+      await updateBuildMac(token, mac.name);
+      setResult({ error: false, text: `Asked ${mac.name} to update: it checks within five minutes, and installs a newer Launchbay between builds.` });
+    } catch (e) {
+      setResult({ error: true, text: e instanceof Error ? e.message : String(e) });
+    } finally {
+      setBusy(false);
+    }
+  }
 
   async function send(): Promise<void> {
     setBusy(true);
@@ -45,6 +58,7 @@ export function BuildMacRow({ apps, mac, token }: Props) {
             {mac.version ? `, Launchbay ${mac.version}` : ''}
           </Text>
         </View>
+        <Button disabled={busy} label="Update" onPress={update} />
         {mac.can_receive ? (
           <Button label={open ? 'Cancel' : 'Send keys'} onPress={() => setOpen((o) => !o)} />
         ) : (

@@ -141,6 +141,7 @@ pub async fn run(
         .route("/queue/sendable", get(queue_sendable))
         .route("/queue/runners", get(queue_runners))
         .route("/queue/send", post(queue_send))
+        .route("/queue/runners/{name}/update", post(queue_update_runner))
         .route("/runner/status", get(runner_status))
         .route("/runner/readiness", get(runner_readiness))
         .route("/runner/join", post(runner_join))
@@ -744,6 +745,17 @@ async fn queue_runners(State(d): State<S>) -> ApiResult<Json<Value>> {
     })
     .await?;
     Ok(Json(v))
+}
+
+/// Asks a build Mac to look for a newer Launchbay now; see `runner update`.
+async fn queue_update_runner(
+    State(d): State<S>,
+    axum::extract::Path(name): axum::extract::Path<String>,
+) -> ApiResult<Json<Value>> {
+    let home = d.home.clone();
+    let asked = name.clone();
+    blocking(move || crate::runner::request_update(&home, &asked)).await?;
+    Ok(Json(json!({ "requested": name })))
 }
 
 #[derive(Deserialize)]

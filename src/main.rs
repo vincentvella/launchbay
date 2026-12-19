@@ -95,6 +95,9 @@ enum RunnerAction {
     },
     /// Take a Mac off the queue (revokes its token)
     Rm { name: String },
+    /// Ask a build Mac to look for a newer Launchbay now (within five minutes), rather than at
+    /// its next six-hourly check; it installs it between builds
+    Update { name: String },
     /// Take this Mac off its queue
     Leave,
     /// For each app this Mac builds for the queue: what it still needs, per platform
@@ -1262,6 +1265,13 @@ fn runner_cmd(action: RunnerAction) -> Result<()> {
                     app.as_str().unwrap_or("?")
                 );
             }
+            Ok(())
+        }
+        RunnerAction::Update { name } => {
+            runner::request_update(&home, &name)?;
+            println!(
+                "asked {name} to update: it checks within five minutes, and installs a newer Launchbay between builds"
+            );
             Ok(())
         }
         RunnerAction::Rm { name } => {

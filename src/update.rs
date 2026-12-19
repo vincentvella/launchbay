@@ -233,24 +233,44 @@ pub fn check(home: &Path, busy: bool, as_version: Option<&str>) -> Result<Option
 }
 
 /// Checks every six hours (and soon after start) while the daemon runs from the Runner app.
+/// One check, its outcome logged and kept for the runner app.
+async fn check_once(d: &S, busy: bool) {
+    let home = d.home().to_path_buf();
+    match tokio::task::spawn_blocking(move || check(&home, busy, None)).await {
+        Ok(Err(e)) => {
+            eprintln!("update: {e:#}");
+            set_state(json!({ "current": env!("CARGO_PKG_VERSION"), "error": format!("{e:#}") }));
+        }
+        Err(e) => eprintln!("update: {e}"),
+        Ok(Ok(_)) => {}
+    }
+}
+
+fn building(d: &S) -> bool {
+    d.with_db(|db| db.running()).is_ok_and(|r| !r.is_empty())
+}
+
+/// A check asked for from another Mac: now, or as soon as the builds running here finish.
+pub async fn requested(d: S) {
+    if bundle().is_none() {
+        eprintln!("update: asked to update, but this Launchbay isn't running from the Runner app");
+        return;
+    }
+    eprintln!("update: asked to look for a newer Launchbay now");
+    while building(&d) {
+        tokio::time::sleep(Duration::from_secs(60)).await;
+    }
+    check_once(&d, false).await;
+}
+
 pub async fn run(d: S) {
     if bundle().is_none() {
         return;
     }
     tokio::time::sleep(Duration::from_secs(120)).await;
     loop {
-        let busy = d.with_db(|db| db.running()).is_ok_and(|r| !r.is_empty());
-        let home = d.home().to_path_buf();
-        match tokio::task::spawn_blocking(move || check(&home, busy, None)).await {
-            Ok(Err(e)) => {
-                eprintln!("update: {e:#}");
-                set_state(
-                    json!({ "current": env!("CARGO_PKG_VERSION"), "error": format!("{e:#}") }),
-                );
-            }
-            Err(e) => eprintln!("update: {e}"),
-            Ok(Ok(_)) => {}
-        }
+        let busy = building(&d);
+        check_once(&d, busy).await;
         // A build was running: look again soon rather than in six hours.
         let wait = if busy {
             Duration::from_secs(600)

@@ -192,6 +192,12 @@ export class Queue extends DurableObject<Env> {
           this.ctx.storage.sql.exec(`ALTER TABLE ${table} ADD COLUMN pubkey TEXT`);
         }
       }
+      // A Mac asked, from another, to look for a newer Launchbay now rather than at its next
+      // six-hourly check. Handed back once, in its next capabilities report.
+      const deviceCols = this.ctx.storage.sql.exec<{ name: string }>('PRAGMA table_info(devices)').toArray();
+      if (!deviceCols.some((c) => c.name === 'update_requested')) {
+        this.ctx.storage.sql.exec('ALTER TABLE devices ADD COLUMN update_requested INTEGER NOT NULL DEFAULT 0');
+      }
     });
   }
 
@@ -237,6 +243,7 @@ export class Queue extends DurableObject<Env> {
     if (m === 'GET' && a === 'parcels' && !b) return this.collectParcels(me);
     if (m === 'GET' && a === 'runners' && !b) return this.runners();
     if (m === 'DELETE' && a === 'devices' && b && !c) return this.revoke(b);
+    if (m === 'POST' && a === 'devices' && b && c === 'update') return this.requestUpdate(b);
     if (a === 'jobs') {
       if (m === 'POST' && !b) return this.queue(req);
       if (m === 'GET' && !b) return this.list(url);
@@ -481,8 +488,29 @@ export class Queue extends DurableObject<Env> {
       version,
       me.name,
     );
+    // Read and cleared with no await between, which a Durable Object runs without interleaving:
+    // a request is acted on exactly once.
+    const update =
+      this.sql<{ update_requested: number }>('SELECT update_requested FROM devices WHERE name = ?', me.name)[0]
+        ?.update_requested === 1;
+    if (update) {
+      this.ctx.storage.sql.exec('UPDATE devices SET update_requested = 0 WHERE name = ?', me.name);
+    }
     this.offer();
-    return Response.json({ name: me.name, caps, slots, version });
+    return Response.json({ name: me.name, caps, slots, version, update });
+  }
+
+  /**
+   * Asks a runner to look for a newer Launchbay at its next capabilities report rather than its
+   * next six-hourly check. All it can do is bring forward an update the runner would install
+   * anyway: what it installs is checked (signed by the same Developer ID team, notarized).
+   */
+  private requestUpdate(name: string): Response {
+    const target = this.sql<{ kind: string }>('SELECT kind FROM devices WHERE name = ?', name)[0];
+    if (!target) throw new HttpError(404, `no device named ${name}`);
+    if (target.kind !== 'runner') throw new HttpError(409, `${name} doesn't take builds, so it has no runner to update`);
+    this.ctx.storage.sql.exec('UPDATE devices SET update_requested = 1 WHERE name = ?', name);
+    return Response.json({ requested: name });
   }
 
   // ---- jobs ----

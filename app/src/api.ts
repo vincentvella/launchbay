@@ -206,6 +206,11 @@ export function listBuildMacs(token: string): Promise<BuildMac[]> {
   return request(token, 'GET', '/queue/runners');
 }
 
+/** Asks a build Mac to look for a newer Launchbay now (within five minutes) rather than in six hours. */
+export function updateBuildMac(token: string, name: string): Promise<{ requested: string }> {
+  return request(token, 'POST', `/queue/runners/${encodeURIComponent(name)}/update`);
+}
+
 /** Sends the apps' keys (their folders) to a build Mac already on the queue, encrypted for it alone. */
 export function sendKeys(token: string, name: string, send: string[]): Promise<{ sent: string[] }> {
   return request(token, 'POST', '/queue/send', { name, send });
