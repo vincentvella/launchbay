@@ -5,11 +5,13 @@ use std::{collections::BTreeSet, fs, path::Path};
 /// Files whose `p[..]`, `raw[..]` and `submit[..]` are build or submit profiles.
 const PROFILE_FILES: [&str; 3] = ["build.rs", "submit.rs", "listing.rs"];
 /// Set by the daemon for its own jobs (or for a tool it runs), not by users.
-const INTERNAL_ENV: [&str; 3] = [
+const INTERNAL_ENV: [&str; 4] = [
     "LAUNCHBAY_JOB_ID",
     "LAUNCHBAY_TEST_SHARED_BUILD",
     // Hands keytool a new keystore's password without putting it on the command line.
     "LAUNCHBAY_KEYSTORE_PW",
+    // An opt-in test against the real EAS (android_keys.rs).
+    "LAUNCHBAY_TEST_EAS_APP",
 ];
 
 /// The leaf key of each `p["a"]["b"]`-style read (`b`), skipping the `ios`/`android` tables.
