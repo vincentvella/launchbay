@@ -336,7 +336,7 @@ pub fn run(a: BuildArgs) -> Result<Option<PathBuf>> {
     }
     let build_number =
         if auto_increment(&raw, &a.platform) && !profile.simulator && a.platform != "web" {
-            Some(next_build_number(&a)?)
+            Some(next_build_number(&a, &app)?)
         } else {
             None
         };
@@ -673,10 +673,10 @@ fn auto_increment(raw: &Value, platform: &str) -> bool {
 /// store instead needs no account and can't fall behind builds made elsewhere.
 /// Fails the build when the store can't say: guessing the project's own number meant minutes of
 /// building for an upload the store then rejected as a duplicate.
-fn next_build_number(a: &BuildArgs) -> Result<u64> {
+fn next_build_number(a: &BuildArgs, app: &Path) -> Result<u64> {
     step("Reading the latest build number from the store (autoIncrement)");
     let n = retry_transient(&[5, 15, 45], || {
-        crate::submit::latest_build_number(&a.project, &a.profile, &a.platform)
+        crate::submit::latest_build_number(&a.project, app, &a.profile, &a.platform)
     })
     .context(
         "couldn't read the latest build number from the store; fix the error above, or turn off \
