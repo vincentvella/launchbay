@@ -1242,14 +1242,32 @@ fn expo_config(project: &Path) -> Option<Value> {
         return Some(v.clone());
     }
     let expo = project.join("node_modules/.bin/expo");
-    let out = Command::new(&expo)
+    let out = match Command::new(&expo)
         .args(["config", "--json", "--type", "public"])
         .current_dir(project)
         .env("CI", "1")
-        .stderr(std::process::Stdio::null())
         .output()
-        .ok()?;
+    {
+        Ok(out) => out,
+        Err(e) => {
+            eprintln!(
+                "warning: couldn't run {} to read the app's config: {e}",
+                expo.display()
+            );
+            return None;
+        }
+    };
     if !out.status.success() {
+        // Said, because what comes next is "no android.package" or the like: a missing setting,
+        // when the real problem is that the config couldn't be evaluated on this Mac at all.
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        let tail: Vec<&str> = stderr.lines().rev().take(15).collect();
+        eprintln!(
+            "warning: `expo config` failed in {} ({}), so the app's app.config file couldn't be read:\n{}",
+            project.display(),
+            out.status,
+            tail.into_iter().rev().collect::<Vec<_>>().join("\n")
+        );
         return None;
     }
     let v = json!({ "expo": serde_json::from_slice::<Value>(&out.stdout).ok()? });
@@ -1893,6 +1911,23 @@ pub(crate) mod tests {
                 "POST /v1/betaAppReviewSubmissions",
             ]
         );
+    }
+
+    #[test]
+    fn a_config_that_wont_evaluate_is_no_config_and_says_why() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = crate::submit::tests::tempdir::Dir::new();
+        fs::write(dir.0.join("app.config.ts"), "export default {}").unwrap();
+        let bin = dir.0.join("node_modules/.bin");
+        fs::create_dir_all(&bin).unwrap();
+        fs::write(
+            bin.join("expo"),
+            "#!/bin/sh\necho 'Error: Node.js 26 is not supported' >&2\nexit 1\n",
+        )
+        .unwrap();
+        fs::set_permissions(bin.join("expo"), fs::Permissions::from_mode(0o755)).unwrap();
+        // None, so callers fall back as before; the reason goes to stderr (the job's log).
+        assert!(expo_config(&dir.0).is_none());
     }
 
     #[cfg(target_os = "macos")]
