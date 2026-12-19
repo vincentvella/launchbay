@@ -92,6 +92,7 @@ Chosen with `--profile` on `submit` and `promote` (default `production`), and us
 | `ios.ascApiKeyId`, `ios.ascApiKeyIssuerId` | App Store Connect API key. |
 | `ios.ascApiKeyPath` | The key's `.p8`, relative to the app. Without it, `~/.appstoreconnect/private_keys/AuthKey_ID.p8`. |
 | `ios.ascAppId` | The app's Apple ID. Saves a lookup by bundle id. |
+| `ios.bundleIdentifier` | Bundle id, instead of `expo.ios.bundleIdentifier` from app.json. |
 | `ios.appleTeamId` | Team for signing, when the keychain has more than one. |
 | `ios.testflightGroups` | TestFlight groups each upload is added to, in a `launchbay.toml` profile. With `eas.json`, which refuses keys EAS doesn't know, use app.json's `launchbay.testflightGroups` (below). |
 | `android.serviceAccountKeyPath` | Google Play service account JSON, relative to the app. |

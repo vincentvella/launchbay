@@ -70,11 +70,40 @@ pub fn run(a: SubmitArgs) -> Result<()> {
 /// The highest build number the store has for this app (0 if none), read with the credentials
 /// of the submit profile named like the build profile. `autoIncrement` builds use this + 1, so
 /// they stay ahead of builds made by EAS or uploaded by hand.
-pub fn latest_build_number(project: &Path, profile: &str, platform: &str) -> Result<u64> {
-    let p = crate::build::load_section(project, "submit", profile)?;
+/// `config` is where the app's config can be read (`expo config` needs its node_modules): a build's
+/// own copy, which a build Mac's checkout, never installed, isn't. Keys still come from `project`.
+pub fn latest_build_number(
+    project: &Path,
+    config: &Path,
+    profile: &str,
+    platform: &str,
+) -> Result<u64> {
+    let mut p = crate::build::load_section(project, "submit", profile)?;
+    fill_app_id(&mut p, config, platform);
     match platform {
         "ios" => asc_latest(project, &p["ios"], ASC_API),
         _ => play_latest(project, &p["android"], PLAY_API),
+    }
+}
+
+/// Fills the submit profile's app id (bundleIdentifier, applicationId) from the app's config in
+/// `config`, when the profile doesn't set it.
+fn fill_app_id(p: &mut Value, config: &Path, platform: &str) {
+    let ids = [
+        ("ios", "bundleIdentifier", "/expo/ios/bundleIdentifier"),
+        ("android", "applicationId", "/expo/android/package"),
+    ];
+    for (os, field, pointer) in ids {
+        if os == platform && p[os][field].is_null() {
+            let id = app_json(config, pointer).or_else(|| {
+                (os == "android")
+                    .then(|| crate::build::gradle_application_id(config))
+                    .flatten()
+            });
+            if let Some(id) = id {
+                p[os][field] = Value::String(id);
+            }
+        }
     }
 }
 
@@ -489,7 +518,11 @@ impl Asc {
         {
             Some(id) => id,
             None => {
-                let bundle = app_json(project, "/expo/ios/bundleIdentifier").context(
+                let bundle = p["bundleIdentifier"]
+                    .as_str()
+                    .map(String::from)
+                    .or_else(|| app_json(project, "/expo/ios/bundleIdentifier"))
+                    .context(
                     "no ios.bundleIdentifier in app.json; set ascAppId in the submit profile (eas.json or launchbay.toml)",
                 )?;
                 let apps = asc.get(
@@ -1773,6 +1806,22 @@ pub(crate) mod tests {
             ])
             .is_err()
         );
+    }
+
+    #[test]
+    fn the_app_id_comes_from_the_builds_copy_unless_the_profile_sets_it() {
+        let d = tempdir::Dir::new();
+        fs::write(
+            d.0.join("app.json"),
+            r#"{"expo": {"ios": {"bundleIdentifier": "com.x.ios"}, "android": {"package": "com.x.android"}}}"#,
+        )
+        .unwrap();
+        let mut p = json!({});
+        fill_app_id(&mut p, &d.0, "android");
+        assert_eq!(p, json!({"android": {"applicationId": "com.x.android"}}));
+        let mut p = json!({"ios": {"bundleIdentifier": "set.in.profile"}});
+        fill_app_id(&mut p, &d.0, "ios");
+        assert_eq!(p["ios"]["bundleIdentifier"], "set.in.profile");
     }
 
     #[test]
