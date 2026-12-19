@@ -901,6 +901,20 @@ pub fn normalize_key(key: &str) -> String {
     }
 }
 
+/// Whether `dir` is in a linked git worktree rather than a repo's main checkout.
+pub fn is_worktree(dir: &Path) -> bool {
+    match (
+        git(dir, &["rev-parse", "--git-dir"]),
+        git(dir, &["rev-parse", "--git-common-dir"]),
+    ) {
+        (Ok(own), Ok(common)) => {
+            let full = |p: &str| fs::canonicalize(dir.join(p)).unwrap_or_else(|_| dir.join(p));
+            full(&own) != full(&common)
+        }
+        _ => false,
+    }
+}
+
 fn git(dir: &Path, args: &[&str]) -> Result<String> {
     let out = Command::new("git").arg("-C").arg(dir).args(args).output()?;
     if !out.status.success() {
@@ -1779,6 +1793,44 @@ mod tests {
             apps(&home.0).into_keys().collect::<Vec<_>>(),
             ["github.com/a/here"]
         );
+    }
+
+    #[test]
+    fn a_linked_worktree_is_told_apart_from_the_main_checkout() {
+        let d = crate::submit::tests::tempdir::Dir::new();
+        let main = d.0.join("main");
+        let run = |dir: &Path, args: &[&str]| {
+            assert!(
+                Command::new("git")
+                    .args(args)
+                    .current_dir(dir)
+                    .output()
+                    .unwrap()
+                    .status
+                    .success(),
+                "{args:?}"
+            );
+        };
+        fs::create_dir_all(&main).unwrap();
+        run(&main, &["init", "-q", "-b", "main"]);
+        run(
+            &main,
+            &[
+                "-c",
+                "user.name=t",
+                "-c",
+                "user.email=t@example.com",
+                "commit",
+                "-q",
+                "--allow-empty",
+                "-m",
+                "one",
+            ],
+        );
+        run(&main, &["worktree", "add", "-q", "../slot", "-b", "slot"]);
+        assert!(!is_worktree(&main));
+        assert!(is_worktree(&d.0.join("slot")));
+        assert!(!is_worktree(&d.0), "not a repository at all");
     }
 
     #[test]

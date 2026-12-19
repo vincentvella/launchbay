@@ -768,8 +768,11 @@ async fn queue_send(State(d): State<S>, Json(s): Json<SendKeys>) -> ApiResult<Js
 
 /// The apps whose keys this Mac could send a joining Mac: the apps it has built.
 async fn queue_sendable(State(d): State<S>) -> ApiResult<Json<Value>> {
-    let projects = d.with_db(|db| db.projects()).map_err(ise)?;
-    // One per app, named after its repo (a worktree's folder is "slot-1"), most recent checkout first.
+    let mut projects = d.with_db(|db| db.projects()).map_err(ise)?;
+    // One per app, named after its repo (a worktree's folder is "slot-1"). The main checkout
+    // wins over a worktree: keystores and credentials.json are git-ignored, so a worktree
+    // usually has none to send. Otherwise the most recent checkout first (a stable sort).
+    projects.sort_by_key(|p| crate::runner::is_worktree(FsPath::new(p)));
     let mut seen = std::collections::HashSet::new();
     let apps: Vec<Value> = projects
         .into_iter()

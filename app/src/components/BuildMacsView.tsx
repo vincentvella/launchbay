@@ -2,7 +2,7 @@ import { useEffect, useState } from 'react';
 import { ScrollView, Text, View } from 'react-native';
 
 import type { BuildMac, Exported } from '../api';
-import { exportApp, listBuildMacs, listProjects, listSendable, queueLink } from '../api';
+import { exportApp, listBuildMacs, listSendable, queueLink } from '../api';
 import { BuildMacRow } from './BuildMacRow';
 import { Button } from './Button';
 
@@ -13,7 +13,6 @@ interface Props {
 /** What a build Mac's Launchbay Runner needs from this Mac: the queue's address and each app's keys. */
 export function BuildMacsView({ token }: Props) {
   const [queue, setQueue] = useState<{ name: string; url: string } | null | undefined>(undefined);
-  const [projects, setProjects] = useState<string[]>([]);
   const [busy, setBusy] = useState<string | null>(null);
   const [exported, setExported] = useState<{ project: string; result: Exported } | null>(null);
   const [error, setError] = useState<string | null>(null);
@@ -22,7 +21,6 @@ export function BuildMacsView({ token }: Props) {
 
   useEffect(() => {
     queueLink(token).then(setQueue, () => setQueue(null));
-    listProjects(token).then(setProjects, () => setProjects([]));
     listBuildMacs(token).then(setMacs, () => setMacs([]));
     listSendable(token).then(setSendable, () => setSendable([]));
   }, [token]);
@@ -70,16 +68,20 @@ export function BuildMacsView({ token }: Props) {
       </View>
       <View className="gap-2">
         <Text className="text-[11px] font-semibold uppercase tracking-wide text-stone-500">Signing keys and secrets</Text>
-        {projects.map((p) => (
-          <View className="flex-row items-center gap-3" key={p}>
+        {/* The same apps Send keys offers: one per app, named after its repo, and only those with a
+            git remote -- an export carries the app's key, which is its remote. */}
+        {sendable.map((a) => (
+          <View className="flex-row items-center gap-3" key={a.project}>
             <Text className="flex-1 text-[13px] text-stone-900 dark:text-stone-100" numberOfLines={1}>
-              {p.split('/').pop()}
-              <Text className="text-stone-500"> {p}</Text>
+              {a.name}
+              <Text className="text-stone-500"> {a.project.replace(/^\/Users\/[^/]+/, '~')}</Text>
             </Text>
-            <Button disabled={busy !== null} label={busy === p ? 'Exporting…' : 'Export'} onPress={() => run(p)} />
+            <Button disabled={busy !== null} label={busy === a.project ? 'Exporting…' : 'Export'} onPress={() => run(a.project)} />
           </View>
         ))}
-        {!projects.length && <Text className="text-stone-500">No apps yet: build one here first.</Text>}
+        {!sendable.length && (
+          <Text className="text-stone-500">No apps yet: build an app with a GitHub remote here first.</Text>
+        )}
       </View>
       {exported && (
         <View className="gap-1 rounded-md border border-green-300 bg-green-50 p-3 dark:border-green-900 dark:bg-green-950">
