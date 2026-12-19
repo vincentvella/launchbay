@@ -2,6 +2,7 @@
 //! by the same Developer ID team as the running app, notarized, the version it says), and put in
 //! place between builds, then the daemon and the app restart on it.
 
+use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::Mutex;
@@ -39,6 +40,55 @@ pub fn bundle() -> Option<PathBuf> {
     exe.ancestors()
         .find(|p| p.file_name().is_some_and(|n| n == APP_NAME))
         .map(Path::to_path_buf)
+}
+
+/// Puts the Runner's `launchbay` on the PATH, as a link in Homebrew's bin (on the PATH, and
+/// writable without admin). Run at every start, so a Runner that's been set up or updated has it.
+pub fn link_cli() {
+    let Some(exe) = bundle().and_then(|_| std::env::current_exe().ok()?.canonicalize().ok()) else {
+        return; // not running from the Runner app
+    };
+    let path = std::env::var_os("PATH").unwrap_or_default();
+    let dirs = ["/opt/homebrew/bin", "/usr/local/bin"].map(PathBuf::from);
+    match link_into(
+        &exe,
+        &dirs,
+        &std::env::split_paths(&path).collect::<Vec<_>>(),
+    ) {
+        Ok(Some(link)) => println!("linked {} -> {}", link.display(), exe.display()),
+        Ok(None) => {}
+        Err(e) => println!("note: couldn't put launchbay on the PATH: {e:#}"),
+    }
+}
+
+/// Links `exe` as `launchbay` in the first of `dirs` that exists, unless another launchbay
+/// (say, a cargo install) is already on `path`. Only ever replaces a link into a Runner app.
+fn link_into(exe: &Path, dirs: &[PathBuf], path: &[PathBuf]) -> Result<Option<PathBuf>> {
+    let ours = |p: &Path| {
+        fs::read_link(p).is_ok_and(|t| t.components().any(|c| c.as_os_str() == APP_NAME))
+    };
+    for d in path {
+        let p = d.join("launchbay");
+        if p.exists() && !ours(&p) && p.canonicalize().ok().as_deref() != Some(exe) {
+            return Ok(None); // someone else's launchbay comes first: leave it be
+        }
+    }
+    let Some(dir) = dirs.iter().find(|d| d.is_dir()) else {
+        return Ok(None);
+    };
+    let link = dir.join("launchbay");
+    if fs::read_link(&link).is_ok_and(|t| t == exe) {
+        return Ok(None);
+    }
+    if link.symlink_metadata().is_ok() {
+        if !ours(&link) {
+            return Ok(None);
+        }
+        fs::remove_file(&link)?;
+    }
+    std::os::unix::fs::symlink(exe, &link)
+        .with_context(|| format!("linking {}", link.display()))?;
+    Ok(Some(link))
 }
 
 fn arch() -> &'static str {
@@ -284,6 +334,57 @@ pub async fn run(d: S) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_runners_cli_is_linked_unless_another_launchbay_is_on_the_path() {
+        let d = crate::submit::tests::tempdir::Dir::new();
+        let app = d.0.join(APP_NAME).join("Contents/Resources/bin");
+        fs::create_dir_all(&app).unwrap();
+        let exe = app.join("launchbay");
+        fs::write(&exe, "").unwrap();
+        let brew = d.0.join("brew-bin");
+        let missing = d.0.join("no-such-dir");
+        fs::create_dir_all(&brew).unwrap();
+        let dirs = [missing.clone(), brew.clone()];
+
+        // Linked into the first bin that exists, then left alone.
+        assert_eq!(
+            link_into(&exe, &dirs, std::slice::from_ref(&brew)).unwrap(),
+            Some(brew.join("launchbay"))
+        );
+        assert_eq!(fs::read_link(brew.join("launchbay")).unwrap(), exe);
+        assert_eq!(
+            link_into(&exe, &dirs, std::slice::from_ref(&brew)).unwrap(),
+            None
+        );
+
+        // A moved Runner's stale link is replaced.
+        let moved = d.0.join("moved").join(APP_NAME).join("launchbay");
+        fs::create_dir_all(moved.parent().unwrap()).unwrap();
+        fs::write(&moved, "").unwrap();
+        assert!(
+            link_into(&moved, &dirs, std::slice::from_ref(&brew))
+                .unwrap()
+                .is_some()
+        );
+        assert_eq!(fs::read_link(brew.join("launchbay")).unwrap(), moved);
+
+        // Another launchbay earlier on the PATH (a cargo install) wins, and nothing is touched.
+        let cargo = d.0.join("cargo-bin");
+        fs::create_dir_all(&cargo).unwrap();
+        fs::write(cargo.join("launchbay"), "").unwrap();
+        fs::remove_file(brew.join("launchbay")).unwrap();
+        assert_eq!(
+            link_into(&exe, &dirs, &[cargo.clone(), brew.clone()]).unwrap(),
+            None
+        );
+        assert!(brew.join("launchbay").symlink_metadata().is_err());
+
+        // A real file in Homebrew's bin is never replaced.
+        fs::write(brew.join("launchbay"), "mine").unwrap();
+        assert_eq!(link_into(&exe, &dirs, &[]).unwrap(), None);
+        assert_eq!(fs::read_to_string(brew.join("launchbay")).unwrap(), "mine");
+    }
 
     #[test]
     fn compares_versions_by_number() {

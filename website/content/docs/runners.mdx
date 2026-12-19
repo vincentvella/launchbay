@@ -101,6 +101,10 @@ notarizes both with your Developer ID, leaving `Launchbay-Runner-<version>-arm64
 The same from a terminal: `launchbay runner setup <url>`, `launchbay app export` on the laptop and
 `launchbay app import <file>` on the build Mac.
 
+Launchbay Runner carries its own `launchbay`, and each time its service starts it links that into
+Homebrew's bin (`/opt/homebrew/bin`, or `/usr/local/bin` on Intel), so the command works in Terminal
+on a build Mac. It leaves alone any other `launchbay` already on the PATH, such as a `cargo install`.
+
 The file never goes near the queue, and without its passphrase it's useless: it's encrypted with
 [age](https://age-encryption.org), so `age -d` opens it too. A Mac that only queues and watches
 joins with `launchbay runner join <url> --client`. `launchbay runner rm <name>` takes a Mac off
