@@ -157,6 +157,24 @@ Android builds sign with the upload key from the app's `credentials.json`, the l
 Keep it out of git. Without it, the `LAUNCHBAY_ANDROID_*` variables above are used, and without
 those, the project's own release config.
 
+## Android upload keystores
+
+An Android build needs the app's upload keystore, or it's signed with the debug key, which
+Google Play refuses. When the app has none on this Mac (no `credentials.json` pointing at one,
+no `LAUNCHBAY_ANDROID_KEYSTORE`), Launchbay gets one before signing:
+
+1. **From EAS**, when the app is linked to an EAS project that holds one: downloaded with this
+   Mac's EAS login (or an `EXPO_TOKEN` secret), as `eas credentials` would.
+2. **Made new**, when EAS has none either, with keytool, but only on a Mac building its own
+   checkout. A build Mac never makes one: two Macs each making their own would split the app's
+   upload key, and Play accepts only the first. Build its first Android release on your own Mac,
+   then **Send keys**.
+
+Either way it's written as `credentials.json` plus `credentials/android/keystore.jks` in the app's
+folder (0600), and kept out of git through the repository's own `.git/info/exclude`. Back a new
+one up: Google Play ties the app to it at the first upload. **Send keys** and **Export** pull
+from EAS too, so a keystore only EAS has reaches your build Macs.
+
 ## TestFlight groups
 
 Each iOS upload can go straight to TestFlight groups, by name, once Apple has processed it:

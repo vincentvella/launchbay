@@ -1,3 +1,4 @@
+mod android_keys;
 mod build;
 mod daemon;
 mod db;
