@@ -148,6 +148,11 @@ pub fn collect(
     env: &BTreeMap<String, String>,
 ) -> Result<Bundle> {
     let app = crate::runner::app_key(project)?;
+    // A keystore only EAS has is pulled first, so Send keys and Export carry it too.
+    let pull_env: std::collections::HashMap<String, String> = env.clone().into_iter().collect();
+    if let Err(e) = crate::android_keys::pull(project, &pull_env) {
+        println!("note: couldn't pull the Android keystore from EAS: {e:#}");
+    }
     let mut files = BTreeMap::new();
     let creds = credential_files(project);
     if project.join("credentials.json").is_file() {

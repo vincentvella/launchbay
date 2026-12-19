@@ -972,6 +972,10 @@ fn build_android(
     cmd.push("--build-cache".into());
 
     let mut env = env.clone();
+    // An app whose upload keystore is on EAS, or nowhere yet, gets one before it's signed.
+    if let Err(e) = crate::android_keys::ensure_for_build(&crate::home(), project, &env) {
+        println!("warning: couldn't get this app an Android upload keystore: {e:#}");
+    }
     match upload_key(project)? {
         Some((source, key)) => {
             println!("signing with the upload key from {source}");
@@ -1466,6 +1470,10 @@ fn build_flutter_android(
     build_number: Option<u64>,
 ) -> Result<PathBuf> {
     let mut env = env.clone();
+    // An app whose upload keystore is on EAS, or nowhere yet, gets one before it's signed.
+    if let Err(e) = crate::android_keys::ensure_for_build(&crate::home(), project, &env) {
+        println!("warning: couldn't get this app an Android upload keystore: {e:#}");
+    }
     match upload_key(project)? {
         Some((source, key)) => {
             println!("signing with the upload key from {source}");
