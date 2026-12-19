@@ -318,3 +318,33 @@ describe('parcels: keys sent from one Mac to another, encrypted for the recipien
     });
   });
 });
+
+describe('asking a runner to update now', () => {
+  async function reportCaps(token: string): Promise<{ update: boolean }> {
+    return json<{ update: boolean }>(
+      await call('/v1/runner/caps', { method: 'PUT', token, json: { caps: [], slots: {}, version: '0.3.6' } }),
+    );
+  }
+
+  it('hands the request to the runner once, in its next capabilities report', async () => {
+    const { laptop, join } = await setUp();
+    const mini = await join('mini', 'runner');
+    expect((await reportCaps(mini)).update).toBe(false);
+    expect((await call('/v1/devices/mini/update', { token: laptop, json: {} })).status).toBe(200);
+    expect((await reportCaps(mini)).update).toBe(true);
+    expect((await reportCaps(mini)).update).toBe(false);
+  });
+
+  it('refuses a Mac that is not there, or that does not take builds', async () => {
+    const { laptop, join } = await setUp();
+    await join('watcher', 'client');
+    expect((await call('/v1/devices/nobody/update', { token: laptop, json: {} })).status).toBe(404);
+    expect((await call('/v1/devices/watcher/update', { token: laptop, json: {} })).status).toBe(409);
+  });
+
+  it('needs a device token to ask', async () => {
+    const { join } = await setUp();
+    await join('mini', 'runner');
+    expect((await call('/v1/devices/mini/update', { json: {} })).status).toBe(401);
+  });
+});

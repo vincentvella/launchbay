@@ -75,7 +75,9 @@ x86_64 image on an Intel Mac), and [Homebrew](https://brew.sh). Then:
 
 Launchbay Runner keeps itself up to date: every six hours it looks for a newer release, and
 between builds downloads it, checks it's signed by the same Developer ID team and notarized, swaps
-it in and restarts (`launchbay update` does it now).
+it in and restarts. To have it look now, from your laptop: **Update** next to it in
+**Build Macs**, or `launchbay runner update <name>`. It hears within five minutes and installs
+between builds; on the build Mac itself, `launchbay update` does the same.
 
 Changes to the Runner's window that are only JavaScript arrive faster, as a
 [JavaScript update](https://basaltjs.dev/docs/reference/updates): the Runner

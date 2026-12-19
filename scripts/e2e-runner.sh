@@ -107,6 +107,13 @@ echo "$R" | jq -e '.missing[] | select(.path != null and (.path | endswith("/str
 lb b runner app ls | grep -q stray && fail "mac-b took up an app it was only suggested"
 ok "an app only listed on the queue is suggested, not taken up"
 
+# Asked from another Mac to update now, mac-b hears it at its next capabilities report. Not
+# running from the Runner app, it says so rather than installing anything.
+lb a runner update mac-b | grep -q "asked mac-b to update" || fail "runner update didn't ask"
+for _ in $(seq 100); do grep -q "asked to update" "$T/b/daemon.log" && break; sleep 0.3; done
+grep -q "asked to update" "$T/b/daemon.log" || fail "mac-b never heard it was asked to update"
+ok "a Mac asked to update hears it at its next report"
+
 # Two jobs, two Macs: each takes one. The gate is closed so the first holds its Mac's one slot.
 rm "$T/gate"
 J1=$(cd "$T/app-a" && lb a build --platform android --ref main | awk '{print $4}')

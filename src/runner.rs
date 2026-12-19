@@ -42,8 +42,11 @@ fn fast(d: Duration) -> Duration {
         d
     }
 }
-/// What this Mac can do is re-sent this often, and when it starts.
-const CAPS_EVERY: Duration = Duration::from_secs(300);
+/// What this Mac can do is re-sent this often, and when it starts. Also how soon it hears that
+/// another Mac asked it to update.
+fn caps_every() -> Duration {
+    fast(Duration::from_secs(300))
+}
 
 // ---- this Mac's link to a queue ----
 
@@ -1347,11 +1350,16 @@ pub async fn run(d: S) {
         if CAPS_STALE.swap(false, std::sync::atomic::Ordering::Relaxed) {
             caps_at = None;
         }
-        if caps_at.is_none_or(|t| t.elapsed() >= CAPS_EVERY) {
+        if caps_at.is_none_or(|t| t.elapsed() >= caps_every()) {
             let (d2, c2) = (d.clone(), cfg.clone());
             let sent = tokio::task::spawn_blocking(move || report_caps(&d2, &c2)).await;
             match sent {
-                Ok(Ok(())) => caps_at = Some(Instant::now()),
+                Ok(Ok(update)) => {
+                    caps_at = Some(Instant::now());
+                    if update {
+                        tokio::spawn(crate::update::requested(d.clone()));
+                    }
+                }
                 Ok(Err(e)) => eprintln!("runner: couldn't send capabilities: {e:#}"),
                 Err(e) => eprintln!("runner: {e}"),
             }
@@ -1394,17 +1402,26 @@ pub async fn run(d: S) {
     }
 }
 
-fn report_caps(d: &S, cfg: &Config) -> Result<()> {
+/// Tells the queue what this Mac can build; answers whether another Mac asked it to update.
+fn report_caps(d: &S, cfg: &Config) -> Result<bool> {
     let slots: BTreeMap<String, usize> = ["ios", "android"]
         .iter()
         .map(|l| (l.to_string(), d.limit(l)))
         .collect();
     let (caps, slots) = capabilities(d.home(), slots);
-    Queue::new(&cfg.url, Some(cfg.token.clone())).json(
+    let answer = Queue::new(&cfg.url, Some(cfg.token.clone())).json(
         "PUT",
         "/runner/caps",
         Some(json!({ "caps": caps, "slots": slots, "version": env!("CARGO_PKG_VERSION") })),
     )?;
+    Ok(answer["update"].as_bool().unwrap_or(false))
+}
+
+/// Asks the runner `name` to look for a newer Launchbay at its next capabilities report (within
+/// five minutes) rather than its next six-hourly check.
+pub fn request_update(home: &Path, name: &str) -> Result<()> {
+    let (_, q) = Queue::open(home)?;
+    q.json("POST", &format!("/devices/{name}/update"), Some(json!({})))?;
     Ok(())
 }
 
