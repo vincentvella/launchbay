@@ -78,6 +78,7 @@ pub async fn run(
         .await
         .with_context(|| format!("port {port} is busy; is another launchbay daemon running?"))?;
     std::fs::create_dir_all(home.join("logs"))?;
+    crate::update::link_cli();
     let db = Db::open(&home.join("launchbay.db"))?;
     let adopted = recover(&db, &home)?;
     if adopted.is_empty() {
