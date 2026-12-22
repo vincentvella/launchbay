@@ -811,7 +811,7 @@ fn build_ios(
     fs::create_dir_all(&build)?;
     fs::write(&script, include_str!("ios_signing.rb"))?;
     let signing: Value = serde_json::from_str(&capture(
-        Command::new("ruby")
+        signing_ruby()
             .arg(&script)
             .arg(&xcodeproj)
             .arg(team)
@@ -904,6 +904,37 @@ fn export_options(method: &str, signing: &Value) -> Result<String> {
         team = field("team")?,
         cert = field("certificate")?,
     ))
+}
+
+/// A Ruby that can load the `xcodeproj` gem the signing script needs. A Homebrew CocoaPods (how a
+/// build Mac gets it) keeps its gems in its own GEM_HOME, run by Homebrew's Ruby, out of reach of
+/// the system `ruby`; a gem install (rbenv, say) is in reach of `ruby` itself.
+fn signing_ruby() -> Command {
+    let has_gem = |cmd: &mut Command| {
+        cmd.args(["-e", "require 'xcodeproj'"])
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .status()
+            .is_ok_and(|s| s.success())
+    };
+    if has_gem(&mut Command::new("ruby")) {
+        return Command::new("ruby");
+    }
+    let Some(prefix) =
+        crate::runner::brew().and_then(|b| Some(b.parent()?.parent()?.to_path_buf()))
+    else {
+        return Command::new("ruby");
+    };
+    let (ruby, gems) = (
+        prefix.join("opt/ruby/bin/ruby"),
+        prefix.join("opt/cocoapods/libexec"),
+    );
+    if !has_gem(Command::new(&ruby).env("GEM_HOME", &gems)) {
+        return Command::new("ruby"); // its own error then says what's missing
+    }
+    let mut cmd = Command::new(ruby);
+    cmd.env("GEM_HOME", gems);
+    cmd
 }
 
 /// The Xcode project's folder: `ios/` in an Expo or React Native app, else the app itself when
@@ -1950,6 +1981,29 @@ fn newest_with_ext(dir: &Path, ext: &str) -> Result<Option<PathBuf>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Whatever Ruby the signing script gets can load xcodeproj, when this Mac has it anywhere.
+    /// (Run with PATH=/usr/bin:/bin:/opt/homebrew/bin to check the Homebrew CocoaPods fallback.)
+    #[test]
+    fn the_signing_ruby_loads_xcodeproj() {
+        if crate::runner::brew().is_none() && which_ruby_gem().is_none() {
+            return;
+        }
+        let ok = signing_ruby()
+            .args(["-e", "require 'xcodeproj'"])
+            .status()
+            .is_ok_and(|s| s.success());
+        assert!(ok, "no Ruby here loads xcodeproj");
+    }
+
+    fn which_ruby_gem() -> Option<()> {
+        Command::new("ruby")
+            .args(["-e", "require 'xcodeproj'"])
+            .status()
+            .ok()?
+            .success()
+            .then_some(())
+    }
 
     #[test]
     fn ccache_counts_hits_and_misses_per_compile() {
