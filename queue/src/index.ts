@@ -79,7 +79,7 @@ const MAX_LOG_BYTES = 8 * 1024 * 1024;
 /** Kept from the start of a log that outgrows MAX_LOG_BYTES; the rest of the room keeps its end. */
 const LOG_HEAD_BYTES = 2 * 1024 * 1024;
 /** Stands where a log's middle was dropped; a row of its own, so later cuts find it. */
-export const LOG_CUT_MARK = '\n[… the middle of this log was cut to keep it under 8 MB; the start and the latest part are kept …]\n';
+const LOG_CUT_MARK = '\n[… the middle of this log was cut to keep it under 8 MB; the start and the latest part are kept …]\n';
 const NAME = /^[a-z0-9][a-z0-9-]{0,39}$/;
 /** An age post-quantum recipient (ML-KEM-768 with X25519): the public half of a key that never leaves its Mac. */
 const PUBKEY = /^age1pq1[02-9ac-hj-np-z]{1000,3000}$/;
