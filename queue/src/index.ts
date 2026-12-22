@@ -76,6 +76,10 @@ const ONLINE_MS = 60_000;
 const JOIN_MS = 10 * 60_000;
 /** Per job; a build that prints more has its log cut there. */
 const MAX_LOG_BYTES = 8 * 1024 * 1024;
+/** Kept from the start of a log that outgrows MAX_LOG_BYTES; the rest of the room keeps its end. */
+const LOG_HEAD_BYTES = 2 * 1024 * 1024;
+/** Stands where a log's middle was dropped; a row of its own, so later cuts find it. */
+export const LOG_CUT_MARK = '\n[… the middle of this log was cut to keep it under 8 MB; the start and the latest part are kept …]\n';
 const NAME = /^[a-z0-9][a-z0-9-]{0,39}$/;
 /** An age post-quantum recipient (ML-KEM-768 with X25519): the public half of a key that never leaves its Mac. */
 const PUBKEY = /^age1pq1[02-9ac-hj-np-z]{1000,3000}$/;
@@ -636,10 +640,42 @@ export class Queue extends DurableObject<Env> {
       'SELECT COALESCE(SUM(LENGTH(text)), 0) AS used, COALESCE(MAX(seq), -1) + 1 AS next FROM logs WHERE job_id = ?',
       id,
     )[0];
-    if (used >= MAX_LOG_BYTES) return Response.json({ next, truncated: true });
-    const chunk = used + text.length > MAX_LOG_BYTES ? `${text.slice(0, MAX_LOG_BYTES - used)}\n[log cut at 8 MB]\n` : text;
+    // A chunk bigger than the room for a log's end keeps only its own end.
+    const room = MAX_LOG_BYTES - LOG_HEAD_BYTES;
+    const chunk = text.length > room ? text.slice(-room) : text;
     this.ctx.storage.sql.exec('INSERT INTO logs (job_id, seq, text) VALUES (?, ?, ?)', id, next, chunk);
+    if (used + chunk.length > MAX_LOG_BYTES) this.trimLog(id);
     return Response.json({ next: next + 1 });
+  }
+
+  /**
+   * Keeps a log under MAX_LOG_BYTES by dropping its oldest chunks after the first LOG_HEAD_BYTES,
+   * so its end (where a build says how it went) is always there. Readers following it with
+   * `after` just skip what was dropped.
+   */
+  private trimLog(id: number): void {
+    const rows = this.sql<{ seq: number; len: number; mark: number }>(
+      'SELECT seq, LENGTH(text) AS len, text = ? AS mark FROM logs WHERE job_id = ? ORDER BY seq',
+      LOG_CUT_MARK,
+      id,
+    );
+    let total = 0;
+    for (const r of rows) total += r.len;
+    let i = rows.findIndex((r) => r.mark);
+    if (i < 0) {
+      // The first cut: the chunk after the start becomes the mark.
+      let head = 0;
+      i = 0;
+      while (i < rows.length - 1 && head + rows[i].len <= LOG_HEAD_BYTES) head += rows[i++].len;
+      if (i >= rows.length - 1) return;
+      this.ctx.storage.sql.exec('UPDATE logs SET text = ? WHERE job_id = ? AND seq = ?', LOG_CUT_MARK, id, rows[i].seq);
+      total += LOG_CUT_MARK.length - rows[i].len;
+    }
+    // Never the newest chunk, which just came in.
+    for (let j = i + 1; total > MAX_LOG_BYTES && j < rows.length - 1; j++) {
+      this.ctx.storage.sql.exec('DELETE FROM logs WHERE job_id = ? AND seq = ?', id, rows[j].seq);
+      total -= rows[j].len;
+    }
   }
 
   /** The log from chunk `after` on; `x-next` is where the next read starts, for following it. */
