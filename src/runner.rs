@@ -1552,12 +1552,21 @@ async fn follow(d: S, cfg: Config, local: i64, remote: i64, mut sent: u64) {
             .is_none_or(|j| !matches!(j.status.as_str(), "queued" | "running"));
         // Log first, so a finished job's last lines arrive before its end.
         let (c2, log2) = (cfg.clone(), log.clone());
-        if let Ok(Ok(n)) =
-            tokio::task::spawn_blocking(move || send_log(&c2, remote, &log2, sent)).await
+        let sending = tokio::task::spawn_blocking(move || send_log(&c2, remote, &log2, sent)).await;
+        let send_failed = !matches!(sending, Ok(Ok(_)));
+        if let Ok(Ok(n)) = sending
             && n != sent
         {
             sent = n;
             let _ = d.with_db(|db| db.set_log_sent(local, sent));
+        }
+        // A build can write far faster than one piece a pass (xcodebuild near the end of an
+        // archive), so a finished job's log is sent to its end before the end is reported: once
+        // reported, the queue takes no more, and the lines that say why it failed were lost.
+        // shortcut: a failing send ends it with what got there, so a dead link can't hold the job.
+        let behind = fs::metadata(&log).is_ok_and(|m| m.len() > sent);
+        if done && behind && !send_failed {
+            continue;
         }
         if done {
             let (c2, j2, home) = (cfg.clone(), job.clone(), d.home().to_path_buf());
