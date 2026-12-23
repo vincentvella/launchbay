@@ -44,7 +44,9 @@ git clone -q "$T/other.git" "$T/other" 2>/dev/null
 
 # Two Macs. The stand-in build waits on a gate file, so a test can hold a job running.
 touch "$T/gate"
-export LAUNCHBAY_TEST_SHARED_BUILD="echo building; for i in \$(seq 300); do [ -f '$T/gate' ] && break; sleep 0.1; done; echo built"
+# It ends with a burst far bigger than one log piece (as xcodebuild does), so "built", its last line,
+# reaches the queue only if a finished job's log is sent to its end.
+export LAUNCHBAY_TEST_SHARED_BUILD="echo building; for i in \$(seq 300); do [ -f '$T/gate' ] && break; sleep 0.1; done; yes 0123456789012345678901234567890123456789 | head -n 30000; echo built"
 export ANDROID_HOME=$T/sdk LAUNCHBAY_ANDROID_KEYSTORE=$T/upload.jks
 mkdir -p "$ANDROID_HOME"; touch "$LAUNCHBAY_ANDROID_KEYSTORE"
 # Plain variables, not an associative array: macOS still ships bash 3.2.
