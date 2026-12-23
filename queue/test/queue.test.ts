@@ -175,6 +175,20 @@ describe('a running job', () => {
     expect((await call(`/v1/runner/jobs/${id}/renew`, { method: 'POST', token: mini })).status).toBe(409);
   });
 
+  it('keeps the start and the end of a log too big to keep whole', async () => {
+    const { laptop, mini, id } = await running();
+    const mb = (c: string) => `${c.repeat(1024 * 1024 - 1)}\n`;
+    await call(`/v1/runner/jobs/${id}/log`, { token: mini, text: '==> Exporting\n' });
+    for (const c of 'abcdefghijkl') await call(`/v1/runner/jobs/${id}/log`, { token: mini, text: mb(c) });
+    await call(`/v1/runner/jobs/${id}/log`, { token: mini, text: '** ARCHIVE FAILED **\n' });
+    const log = await (await call(`/v1/jobs/${id}/log`, { token: laptop })).text();
+    expect(log.length).toBeLessThanOrEqual(8 * 1024 * 1024);
+    expect(log.startsWith('==> Exporting\na')).toBe(true);
+    expect(log.endsWith('l\n** ARCHIVE FAILED **\n')).toBe(true);
+    expect(log.split('the middle of this log was cut').length).toBe(2); // one mark, however many cuts
+    expect(log).not.toContain('d'.repeat(10)); // the middle went
+  });
+
   it('only takes reports from the Mac that holds it', async () => {
     const { laptop, id } = await running();
     expect((await call(`/v1/runner/jobs/${id}/log`, { token: laptop, text: 'x' })).status).toBe(409);
