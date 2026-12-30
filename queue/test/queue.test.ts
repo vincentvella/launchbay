@@ -180,6 +180,8 @@ describe('a running job', () => {
     const mb = (c: string) => `${c.repeat(1024 * 1024 - 1)}\n`;
     await call(`/v1/runner/jobs/${id}/log`, { token: mini, text: '==> Exporting\n' });
     for (const c of 'abcdefghijkl') {
+      // As a Runner does: the test lease is short, and twelve 1 MB sends can outlast it on CI.
+      await call(`/v1/runner/jobs/${id}/renew`, { method: 'POST', token: mini });
       const r = await call(`/v1/runner/jobs/${id}/log`, { token: mini, text: mb(c) });
       expect(r.status, `log ${c}: ${await r.clone().text()}`).toBe(200);
     }
