@@ -388,7 +388,8 @@ pub fn run(a: BuildArgs) -> Result<Option<PathBuf>> {
                 let team = apple_team(&a.project, &a.profile);
                 // Flutter's build number went into Generated.xcconfig in flutter_prepare.
                 let number = if flutter { None } else { build_number };
-                build_ios(&app, &profile, &out, &env, number, &team)?
+                let key = crate::submit::asc_key(&a.project, &a.profile);
+                build_ios(&app, &profile, &out, &env, number, &team, key)?
             }
             "android" if flutter => {
                 build_flutter_android(&app, &a.project, &profile, &out, &env, build_number)?
@@ -724,6 +725,7 @@ fn build_ios(
     env: &HashMap<String, String>,
     build_number: Option<u64>,
     team: &str,
+    asc_key: Option<(PathBuf, String, String)>,
 ) -> Result<PathBuf> {
     let ios = ios_root(app);
     // A workspace when there is one (CocoaPods makes one), else the project (Swift packages only).
@@ -834,22 +836,30 @@ fn build_ios(
     let plist = build.join("ExportOptions.plist");
     fs::write(&plist, export_options(p.ios_export.method(), &signing)?)?;
     let export = build.join("export");
-    sh(
-        [
-            "xcodebuild",
-            "-exportArchive",
-            "-archivePath",
-            &archive.to_string_lossy(),
-            "-exportPath",
-            &export.to_string_lossy(),
-            "-exportOptionsPlist",
-            &plist.to_string_lossy(),
-        ]
-        .map(String::from)
-        .to_vec(),
-        app,
-        env,
-    )?;
+    let mut cmd = [
+        "xcodebuild",
+        "-exportArchive",
+        "-archivePath",
+        &archive.to_string_lossy(),
+        "-exportPath",
+        &export.to_string_lossy(),
+        "-exportOptionsPlist",
+        &plist.to_string_lossy(),
+    ]
+    .map(String::from)
+    .to_vec();
+    // With the API key the export never asks Xcode's Apple ID account, which can sit expired.
+    if let Some((path, id, issuer)) = asc_key {
+        cmd.extend([
+            "-authenticationKeyPath".into(),
+            path.to_string_lossy().into_owned(),
+            "-authenticationKeyID".into(),
+            id,
+            "-authenticationKeyIssuerID".into(),
+            issuer,
+        ]);
+    }
+    sh(cmd, app, env)?;
     let ipa = find_ext(&export, "ipa")?.context("export produced no .ipa")?;
     let dest = out.join(ipa.file_name().unwrap());
     fs::copy(&ipa, &dest)?;

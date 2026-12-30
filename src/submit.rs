@@ -479,6 +479,20 @@ fn asc_credentials(p: &Value) -> Result<(String, String)> {
     ))
 }
 
+/// The App Store Connect API key (its .p8, id, issuer) the environment or the submit profile
+/// names, if it's here. xcodebuild's export signs in with it, so a build Mac needn't have Xcode
+/// signed in to an Apple ID (an expired session there failed every export).
+pub(crate) fn asc_key(project: &Path, profile: &str) -> Option<(PathBuf, String, String)> {
+    let p = crate::build::load_section(project, "submit", profile).ok()?;
+    let p = &p["ios"];
+    let (id, issuer) = asc_credentials(p).ok()?;
+    let path = match setting("LAUNCHBAY_ASC_KEY_PATH", &p["ascApiKeyPath"]) {
+        Some(k) => project.join(k),
+        None => default_p8(project, &id).ok()?,
+    };
+    path.is_file().then_some((path, id, issuer))
+}
+
 pub(crate) const ASC_API: &str = "https://api.appstoreconnect.apple.com";
 
 /// An App Store Connect API client for one app.
@@ -1806,6 +1820,33 @@ pub(crate) mod tests {
             ])
             .is_err()
         );
+    }
+
+    #[test]
+    fn the_export_signs_in_with_the_profiles_api_key_when_its_there() {
+        let d = tempdir::Dir::new();
+        fs::write(
+            d.0.join("eas.json"),
+            r#"{"submit": {"production": {"ios": {"ascApiKeyId": "KEY1", "ascApiKeyIssuerId": "iss", "ascApiKeyPath": "keys/AuthKey_KEY1.p8"}}}}"#,
+        )
+        .unwrap();
+        assert_eq!(asc_key(&d.0, "production"), None, "no key file yet");
+        fs::create_dir_all(d.0.join("keys")).unwrap();
+        fs::write(d.0.join("keys/AuthKey_KEY1.p8"), "").unwrap();
+        // The environment wins over the profile, as for uploads; this test runs without it set.
+        if std::env::var_os("LAUNCHBAY_ASC_KEY_ID").is_none()
+            && std::env::var_os("LAUNCHBAY_ASC_KEY_PATH").is_none()
+        {
+            assert_eq!(
+                asc_key(&d.0, "production"),
+                Some((
+                    d.0.join("keys/AuthKey_KEY1.p8"),
+                    "KEY1".into(),
+                    "iss".into()
+                ))
+            );
+        }
+        assert_eq!(asc_key(&d.0, "no-such-profile"), None);
     }
 
     #[test]

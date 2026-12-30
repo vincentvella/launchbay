@@ -1545,6 +1545,8 @@ async fn follow(d: S, cfg: Config, local: i64, remote: i64, mut sent: u64) {
     let log = d.home().join("logs").join(format!("{local}.log"));
     let mut renewed = Instant::now() - renew_every();
     let mut canceled = false;
+    // Sends of a finished job's log that failed in a row: retried, backing off, before giving up.
+    let mut end_failures = 0u32;
     loop {
         let job = d.job(local);
         let done = job
@@ -1563,10 +1565,23 @@ async fn follow(d: S, cfg: Config, local: i64, remote: i64, mut sent: u64) {
         // A build can write far faster than one piece a pass (xcodebuild near the end of an
         // archive), so a finished job's log is sent to its end before the end is reported: once
         // reported, the queue takes no more, and the lines that say why it failed were lost.
-        // shortcut: a failing send ends it with what got there, so a dead link can't hold the job.
+        // A failing send is retried, backing off, for about four minutes (a build Mac's link to
+        // the queue drops for a while now and then), then it ends with what got there, so a dead
+        // link can't hold the job open.
         let behind = fs::metadata(&log).is_ok_and(|m| m.len() > sent);
-        if done && behind && !send_failed {
-            continue;
+        if done && behind {
+            if !send_failed {
+                end_failures = 0;
+                continue;
+            }
+            if end_failures < END_SEND_TRIES {
+                end_failures += 1;
+                tokio::time::sleep(end_backoff(end_failures)).await;
+                continue;
+            }
+            eprintln!(
+                "runner: couldn't send the end of queue job {remote}'s log; reporting it without"
+            );
         }
         if done {
             let (c2, j2, home) = (cfg.clone(), job.clone(), d.home().to_path_buf());
@@ -1603,6 +1618,14 @@ async fn follow(d: S, cfg: Config, local: i64, remote: i64, mut sent: u64) {
         }
         tokio::time::sleep(log_every()).await;
     }
+}
+
+/// Tries at sending a finished job's last log before reporting it without.
+const END_SEND_TRIES: u32 = 8;
+
+/// The wait before the `n`th retry: 2, 4, 8 ... seconds, at most a minute (about four in all).
+fn end_backoff(n: u32) -> Duration {
+    fast(Duration::from_secs(2u64.pow(n.min(6)).min(60)))
 }
 
 /// The queue no longer counts this Mac as running the job (409), or never heard of it.
@@ -1683,6 +1706,14 @@ fn report_end(cfg: &Config, remote: i64, job: Option<&crate::db::Job>, _home: &P
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_finished_jobs_last_log_is_retried_for_about_four_minutes() {
+        let total: Duration = (1..=END_SEND_TRIES).map(end_backoff).sum();
+        assert_eq!(end_backoff(1), Duration::from_secs(2));
+        assert_eq!(end_backoff(END_SEND_TRIES), Duration::from_secs(60));
+        assert_eq!(total, Duration::from_secs(242));
+    }
 
     #[test]
     fn ssh_and_https_spellings_of_a_repo_agree() {
