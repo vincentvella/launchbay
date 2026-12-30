@@ -80,6 +80,12 @@ const MAX_LOG_BYTES = 8 * 1024 * 1024;
 const LOG_HEAD_BYTES = 2 * 1024 * 1024;
 /** Stands where a log's middle was dropped; a row of its own, so later cuts find it. */
 const LOG_CUT_MARK = '\n[… the middle of this log was cut to keep it under 8 MB; the start and the latest part are kept …]\n';
+
+const encoder = new TextEncoder();
+/** A string's size in UTF-8, as the log's limits count it. */
+function bytes(text: string): number {
+  return encoder.encode(text).length;
+}
 const NAME = /^[a-z0-9][a-z0-9-]{0,39}$/;
 /** An age post-quantum recipient (ML-KEM-768 with X25519): the public half of a key that never leaves its Mac. */
 const PUBKEY = /^age1pq1[02-9ac-hj-np-z]{1000,3000}$/;
@@ -637,14 +643,15 @@ export class Queue extends DurableObject<Env> {
     this.held(id, me);
     const text = await req.text();
     const { used, next } = this.sql<{ used: number; next: number }>(
-      'SELECT COALESCE(SUM(LENGTH(text)), 0) AS used, COALESCE(MAX(seq), -1) + 1 AS next FROM logs WHERE job_id = ?',
+      // octet_length comes from each row's header; LENGTH would read all of every chunk, on every send.
+      'SELECT COALESCE(SUM(octet_length(text)), 0) AS used, COALESCE(MAX(seq), -1) + 1 AS next FROM logs WHERE job_id = ?',
       id,
     )[0];
     // A chunk bigger than the room for a log's end keeps only its own end.
     const room = MAX_LOG_BYTES - LOG_HEAD_BYTES;
     const chunk = text.length > room ? text.slice(-room) : text;
     this.ctx.storage.sql.exec('INSERT INTO logs (job_id, seq, text) VALUES (?, ?, ?)', id, next, chunk);
-    if (used + chunk.length > MAX_LOG_BYTES) this.trimLog(id);
+    if (used + bytes(chunk) > MAX_LOG_BYTES) this.trimLog(id);
     return Response.json({ next: next + 1 });
   }
 
@@ -654,8 +661,10 @@ export class Queue extends DurableObject<Env> {
    * `after` just skip what was dropped.
    */
   private trimLog(id: number): void {
+    // Text is only compared for rows the mark's size, so this reads row headers, not the log.
     const rows = this.sql<{ seq: number; len: number; mark: number }>(
-      'SELECT seq, LENGTH(text) AS len, text = ? AS mark FROM logs WHERE job_id = ? ORDER BY seq',
+      'SELECT seq, octet_length(text) AS len, (octet_length(text) = ? AND text = ?) AS mark FROM logs WHERE job_id = ? ORDER BY seq',
+      bytes(LOG_CUT_MARK),
       LOG_CUT_MARK,
       id,
     );
@@ -669,7 +678,7 @@ export class Queue extends DurableObject<Env> {
       while (i < rows.length - 1 && head + rows[i].len <= LOG_HEAD_BYTES) head += rows[i++].len;
       if (i >= rows.length - 1) return;
       this.ctx.storage.sql.exec('UPDATE logs SET text = ? WHERE job_id = ? AND seq = ?', LOG_CUT_MARK, id, rows[i].seq);
-      total += LOG_CUT_MARK.length - rows[i].len;
+      total += bytes(LOG_CUT_MARK) - rows[i].len;
     }
     // Never the newest chunk, which just came in.
     for (let j = i + 1; total > MAX_LOG_BYTES && j < rows.length - 1; j++) {
