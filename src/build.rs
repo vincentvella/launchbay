@@ -859,7 +859,7 @@ fn build_ios(
             issuer,
         ]);
     }
-    sh(cmd, app, env)?;
+    sh(cmd, app, &system_tools_first(env))?;
     let ipa = find_ext(&export, "ipa")?.context("export produced no .ipa")?;
     let dest = out.join(ipa.file_name().unwrap());
     fs::copy(&ipa, &dest)?;
@@ -1794,6 +1794,24 @@ fn sh_watched(
     }
 }
 
+/// `env` with the system's own tools ahead of everything else on PATH. Making the .ipa, Xcode's
+/// `/usr/bin/rsync` (Apple's openrsync) starts its other half as whatever `rsync` is first on PATH;
+/// a Homebrew rsync 3.x there (opam pulls one in) doesn't know `--extended-attributes`, and the
+/// export ends in "Copy failed".
+fn system_tools_first(env: &HashMap<String, String>) -> HashMap<String, String> {
+    let rest = env
+        .get("PATH")
+        .cloned()
+        .or_else(|| std::env::var("PATH").ok())
+        .unwrap_or_default();
+    let mut env = env.clone();
+    env.insert(
+        "PATH".into(),
+        format!("/usr/bin:/bin:/usr/sbin:/sbin:{rest}"),
+    );
+    env
+}
+
 fn sh(cmd: Vec<String>, cwd: &Path, env: &HashMap<String, String>) -> Result<()> {
     println!("$ {}", cmd.join(" "));
     let status = Command::new(&cmd[0])
@@ -1991,6 +2009,17 @@ fn newest_with_ext(dir: &Path, ext: &str) -> Result<Option<PathBuf>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_export_finds_apples_rsync_before_homebrews() {
+        let env = HashMap::from([("PATH".to_string(), "/usr/local/bin:/usr/bin".to_string())]);
+        let path = &system_tools_first(&env)["PATH"];
+        assert!(path.starts_with("/usr/bin:/bin:"), "{path}");
+        assert!(
+            path.ends_with("/usr/local/bin:/usr/bin"),
+            "the rest is kept: {path}"
+        );
+    }
 
     /// Whatever Ruby the signing script gets can load xcodeproj, when this Mac has it anywhere.
     /// (Run with PATH=/usr/bin:/bin:/opt/homebrew/bin to check the Homebrew CocoaPods fallback.)
