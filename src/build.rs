@@ -317,6 +317,12 @@ pub fn run(a: BuildArgs) -> Result<Option<PathBuf>> {
             );
         }
     }
+    // Metro caches each module with the EXPO_PUBLIC_ values it inlined, and a changed value
+    // doesn't miss that cache: caliburr's builds on the mini kept bundling an empty Supabase URL
+    // cached from before it was pulled. So each set of values gets its own cache (Metro's lives
+    // in TMPDIR): builds with the same values still share theirs.
+    let metro = metro_tmpdir(&home, &env)?;
+    env.insert("TMPDIR".into(), format!("{}/", metro.display()));
 
     // Before prebuild, as expo-updates computes it: generated native folders aren't inputs.
     let identity = if js && (a.platform == "ios" || a.platform == "android") {
@@ -1800,6 +1806,26 @@ fn sh_watched(
     }
 }
 
+/// A temp folder for the build named by a hash of its EXPO_PUBLIC_ variables, so Metro's cache
+/// (in TMPDIR) is never reused across different values of them.
+/// shortcut: these folders aren't pruned; one per distinct set of values, so few in practice.
+fn metro_tmpdir(home: &Path, env: &HashMap<String, String>) -> Result<PathBuf> {
+    use sha2::{Digest, Sha256};
+    let mut public: Vec<(&String, &String)> = env
+        .iter()
+        .filter(|(k, _)| k.starts_with("EXPO_PUBLIC_"))
+        .collect();
+    public.sort();
+    let mut h = Sha256::new();
+    for (k, v) in public {
+        h.update(format!("{k}={v}\0"));
+    }
+    let hash = crate::listing::hex(&h.finalize());
+    let dir = home.join("tmp").join(format!("metro-{}", &hash[..16]));
+    fs::create_dir_all(&dir)?;
+    Ok(dir)
+}
+
 /// `env` with the system's own tools ahead of everything else on PATH. Making the .ipa, Xcode's
 /// `/usr/bin/rsync` (Apple's openrsync) starts its other half as whatever `rsync` is first on PATH;
 /// a Homebrew rsync 3.x there (opam pulls one in) doesn't know `--extended-attributes`, and the
@@ -2015,6 +2041,40 @@ fn newest_with_ext(dir: &Path, ext: &str) -> Result<Option<PathBuf>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn metro_gets_a_cache_per_set_of_public_values() {
+        let d = crate::submit::tests::tempdir::Dir::new();
+        let env = |url: &str| {
+            HashMap::from([
+                ("EXPO_PUBLIC_SUPABASE_URL".to_string(), url.to_string()),
+                ("PATH".to_string(), "/usr/bin".to_string()),
+            ])
+        };
+        let a = metro_tmpdir(&d.0, &env("https://a.test")).unwrap();
+        assert!(a.is_dir());
+        assert_eq!(
+            a,
+            metro_tmpdir(&d.0, &env("https://a.test")).unwrap(),
+            "same values, same cache"
+        );
+        assert_ne!(
+            a,
+            metro_tmpdir(&d.0, &env("https://b.test")).unwrap(),
+            "a changed value misses it"
+        );
+        let mut other = env("https://a.test");
+        other.insert("PATH".into(), "/elsewhere".into());
+        assert_eq!(
+            a,
+            metro_tmpdir(&d.0, &other).unwrap(),
+            "only EXPO_PUBLIC_ values count"
+        );
+        assert!(
+            !a.to_string_lossy().contains("a.test"),
+            "values aren't in the name"
+        );
+    }
 
     #[test]
     fn the_export_finds_apples_rsync_before_homebrews() {
