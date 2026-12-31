@@ -57,6 +57,9 @@ anything you type. PostHog is set not to keep your IP address or work out your l
 The switch along the bottom of each window turns it off and erases the random ID. The daemon, the
 `launchbay` command and the shared queue send nothing, and neither does an app built from source.
 
+This website counts page views and errors with PostHog too. It sets no cookies, stores nothing in
+your browser, and skips browsers that ask not to be tracked.
+
 <Callout type="warn" title="The app doesn't start the daemon">
   Launched from Finder, an app gets macOS's bare GUI environment: no Homebrew on PATH and none of
   your `LAUNCHBAY_*` settings, so builds would fail. Instead, its **Set up the daemon** button
