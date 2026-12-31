@@ -30,7 +30,7 @@ use std::{
     io::{BufRead, BufReader, Read, Write},
     net::TcpListener,
     path::{Path, PathBuf},
-    process::{Child, Command, Stdio},
+    process::{Child, Command},
     thread,
     time::{Duration, Instant},
 };
@@ -485,6 +485,12 @@ pub(crate) fn emulator(avd: &str) -> Result<Emulator> {
         .find(|p| !serials.contains(&format!("emulator-{p}").as_str()))
         .context("no free emulator port")?;
     println!("starting {avd} headless on port {port}");
+    // Its output is kept, so a boot that never finishes can say why.
+    let log = crate::home()
+        .join("logs")
+        .join(format!("emulator-{port}.log"));
+    fs::create_dir_all(log.parent().expect("has a parent"))?;
+    let out = fs::File::create(&log)?;
     let child = Command::new(&emu)
         .args(["-avd", avd, "-port", &port.to_string()])
         .args([
@@ -493,8 +499,8 @@ pub(crate) fn emulator(avd: &str) -> Result<Emulator> {
             "-no-boot-anim",
             "-no-snapshot-save",
         ])
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
+        .stdout(out.try_clone()?)
+        .stderr(out)
         .spawn()
         .context("starting the emulator")?;
     let e = Emulator {
@@ -502,20 +508,57 @@ pub(crate) fn emulator(avd: &str) -> Result<Emulator> {
         serial: format!("emulator-{port}"),
         started: Some(child),
     };
-    run_ok(&mut e.adb(&["wait-for-device"]), "waiting for the emulator")?;
+    wait_for_boot(&e, &log, BOOT_LIMIT)?;
+    Ok(e)
+}
+
+const BOOT_LIMIT: Duration = Duration::from_secs(300);
+
+/// Waits for the emulator to finish booting, all of it inside `limit`. `adb wait-for-device`
+/// isn't used: it waits forever while a device is listed but offline, which is how a boot hangs
+/// (the mini's launch test sat an hour that way). On timeout the emulator stops (when `e` is
+/// dropped) and the error says what adb saw, with the emulator's last output.
+fn wait_for_boot(e: &Emulator, log: &Path, limit: Duration) -> Result<()> {
     let start = Instant::now();
-    while e
-        .shell("getprop sys.boot_completed")
-        .unwrap_or_default()
-        .trim()
-        != "1"
-    {
-        if start.elapsed() > Duration::from_secs(300) {
-            bail!("the emulator didn't finish booting in 5 minutes");
+    loop {
+        // Fails at once while the device is missing or offline.
+        if e.shell("getprop sys.boot_completed")
+            .unwrap_or_default()
+            .trim()
+            == "1"
+        {
+            return Ok(());
+        }
+        if start.elapsed() > limit {
+            let state = e
+                .adb(&["get-state"])
+                .output()
+                .map(|o| {
+                    String::from_utf8_lossy(if o.status.success() {
+                        &o.stdout
+                    } else {
+                        &o.stderr
+                    })
+                    .trim()
+                    .to_string()
+                })
+                .unwrap_or_default();
+            let text = fs::read_to_string(log).unwrap_or_default();
+            let tail: Vec<&str> = text.lines().rev().take(15).collect();
+            bail!(
+                "the emulator didn't finish booting in {} minutes (adb: {}); its last output, from {}:\n{}",
+                limit.as_secs() / 60,
+                if state.is_empty() {
+                    "no answer"
+                } else {
+                    &state
+                },
+                log.display(),
+                tail.into_iter().rev().collect::<Vec<_>>().join("\n")
+            );
         }
         thread::sleep(Duration::from_secs(2));
     }
-    Ok(e)
 }
 
 fn android_capture(
@@ -752,6 +795,41 @@ fn content_type(path: &Path) -> &'static str {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_boot_that_never_finishes_times_out_with_the_emulators_output() {
+        let d = crate::submit::tests::tempdir::Dir::new();
+        // An adb that answers like one whose device stays offline.
+        let adb = d.0.join("adb");
+        fs::write(
+            &adb,
+            "#!/bin/sh\necho 'error: device offline' >&2\nexit 1\n",
+        )
+        .unwrap();
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(&adb, fs::Permissions::from_mode(0o755)).unwrap();
+        let log = d.0.join("emulator.log");
+        fs::write(&log, "INFO | booting\nWARNING | the last thing it said\n").unwrap();
+        let e = Emulator {
+            adb: adb.display().to_string(),
+            serial: "emulator-5580".into(),
+            started: None,
+        };
+        let t = Instant::now();
+        let err = wait_for_boot(&e, &log, Duration::from_millis(100))
+            .unwrap_err()
+            .to_string();
+        assert!(
+            t.elapsed() < Duration::from_secs(5),
+            "it doesn't wait past its limit"
+        );
+        assert!(err.contains("didn't finish booting"), "{err}");
+        assert!(err.contains("device offline"), "says what adb saw: {err}");
+        assert!(
+            err.contains("the last thing it said"),
+            "shows the emulator's output: {err}"
+        );
+    }
     use crate::submit::tests::tempdir;
 
     #[test]
