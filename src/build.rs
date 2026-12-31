@@ -277,15 +277,6 @@ pub fn run(a: BuildArgs) -> Result<Option<PathBuf>> {
     for (name, value) in crate::secrets::values(&home, &a.project)? {
         env.entry(name).or_insert(value);
     }
-    // Then, as on EAS, the app's EAS environment: the 1.2.1 caliburr builds went out without
-    // their Supabase URL because launchbay never read it, and crashed on launch.
-    if app.join("eas.json").is_file()
-        && crate::submit::app_json(&a.project, "/expo/extra/eas/projectId").is_some()
-    {
-        for (name, value) in eas_env(&a.project, &profile.environment, &env, &home, &job)? {
-            env.entry(name).or_insert(value);
-        }
-    }
     env.insert("CI".into(), "1".into());
     // Lets an app config leave dev-only plugins out; EAS_BUILD did that on EAS.
     env.insert("EXPO_RELEASE".into(), "1".into());
@@ -310,6 +301,21 @@ pub fn run(a: BuildArgs) -> Result<Option<PathBuf>> {
     if let Some((pm, pm_dir)) = &pm {
         step(&format!("Installing dependencies with {}", pm.name()));
         sh(pm.install(), pm_dir, &env)?;
+    }
+    // Then, as on EAS, the app's EAS environment: the 1.2.1 caliburr builds went out without
+    // their Supabase URL because launchbay never read it, and crashed on launch. Read in the
+    // build's own copy, once its packages are in: an app.config needs them to say its EAS
+    // project, and a build Mac's checkout never has them (so its builds skipped this unsaid).
+    if app.join("eas.json").is_file() {
+        if crate::submit::app_json(&app, "/expo/extra/eas/projectId").is_some() {
+            for (name, value) in eas_env(&app, &profile.environment, &env, &home, &job)? {
+                env.entry(name).or_insert(value);
+            }
+        } else {
+            println!(
+                "note: eas.json but no EAS project id in the app's config, so no EAS environment is pulled"
+            );
+        }
     }
 
     // Before prebuild, as expo-updates computes it: generated native folders aren't inputs.
