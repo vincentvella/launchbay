@@ -1,6 +1,8 @@
 import { addExitListener, addOutputListener, spawn } from 'basalt-subprocess';
 
+import { requestEvent } from './requestEvent';
 import { shellQuote } from './shell';
+import { capture } from './usage';
 
 /** Set by readToken from LAUNCHBAY_PORT, like the CLI; 7717 by default. */
 let port = 7717;
@@ -62,6 +64,10 @@ async function request<T>(token: string, method: 'GET' | 'POST', path: string, b
   const text = await res.text();
   if (!res.ok) {
     throw new ApiError(text || `HTTP ${res.status}`);
+  }
+  const event = method === 'POST' && requestEvent(path, body);
+  if (event) {
+    capture(...event);
   }
   return JSON.parse(text);
 }

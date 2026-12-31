@@ -15,12 +15,14 @@ import { Banner } from './src/components/Banner';
 import { JoinRequests } from './src/components/JoinRequests';
 import { healthWarning } from './src/health';
 import { ListingsView } from './src/components/ListingsView';
+import { UsageSetting } from './src/components/UsageSetting';
 import { NewBuildForm } from './src/components/NewBuildForm';
 import type { Connection } from './src/useDaemon';
 import { useDaemon } from './src/useDaemon';
 import { useHealth } from './src/useHealth';
 import { isTransientLocation } from './src/install';
 import { shellQuote } from './src/shell';
+import { useUsage } from './src/usage';
 
 const CONNECTION_LABEL: Record<Connection, string> = {
   connecting: 'connecting…',
@@ -108,6 +110,8 @@ export default function App() {
   const health = useHealth();
   const warning = health && healthWarning(health);
   const [dismissed, setDismissed] = useState(false);
+  const down = connection === 'down' && !jobs.length;
+  const usage = useUsage(connection === 'connecting' ? null : down ? 'set up' : view);
 
   useEffect(() => {
     windowControl.setMinimumSize(900, 560);
@@ -157,7 +161,7 @@ export default function App() {
       {warning && !dismissed && <Banner message={warning} onDismiss={() => setDismissed(true)} />}
       {connection === 'live' && token && <JoinRequests token={token} />}
       {showForm && token && <NewBuildForm onQueued={onQueued} token={token} />}
-      {connection === 'down' && !jobs.length ? (
+      {down ? (
         <DaemonDown />
       ) : view === 'history' && token ? (
         <HistoryView jobs={jobs} onSelect={openJob} token={token} />
@@ -173,6 +177,7 @@ export default function App() {
           {selected && token && <JobDetail job={selected} key={selected.id} now={now} onSelect={setSelectedId} token={token} />}
         </View>
       )}
+      <UsageSetting on={usage.on} onChange={usage.setOn} />
     </View>
   );
 }

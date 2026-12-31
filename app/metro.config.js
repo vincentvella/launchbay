@@ -21,4 +21,7 @@ config.resolver.resolveRequest = (context, moduleName, platform) =>
     ? basaltResolve(context, moduleName, platform)
     : uniwindResolve(context, moduleName, platform);
 
+// Metro caches EXPO_PUBLIC_ values into the code, so a release after a development build would miss its key.
+config.cacheVersion = `${config.cacheVersion ?? ''}${process.env.EXPO_PUBLIC_POSTHOG_KEY ?? ''}${process.env.EXPO_PUBLIC_POSTHOG_HOST ?? ''}`;
+
 module.exports = config;

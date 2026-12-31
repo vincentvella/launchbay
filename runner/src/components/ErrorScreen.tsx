@@ -2,6 +2,8 @@ import { Component } from 'react';
 import type { ReactNode } from 'react';
 import { Text, View } from 'react-native';
 
+import { captureError } from '../usage';
+
 interface Props {
   children: ReactNode;
 }
@@ -16,6 +18,10 @@ export class ErrorScreen extends Component<Props, State> {
 
   public static getDerivedStateFromError(error: Error): State {
     return { error };
+  }
+
+  public componentDidCatch(error: Error): void {
+    captureError(error);
   }
 
   public render(): ReactNode {
