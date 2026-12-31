@@ -943,6 +943,22 @@ pub(crate) fn agent() -> ureq::Agent {
         .into()
 }
 
+/// The package name an .aab or .apk was built with, from its own manifest.
+fn artifact_package(path: &Path) -> Option<String> {
+    if path.extension().is_some_and(|e| e == "aab") {
+        let bundletool = crate::screenshots::sdk_tool("bundletool", "bundletool")?;
+        let out = Command::new(bundletool)
+            .args(["dump", "manifest", "--xpath", "/manifest/@package"])
+            .arg(format!("--bundle={}", path.display()))
+            .output()
+            .ok()?;
+        let id = String::from_utf8_lossy(&out.stdout).trim().to_string();
+        (out.status.success() && !id.is_empty()).then_some(id)
+    } else {
+        crate::launch_test::package_of(path).ok()
+    }
+}
+
 fn android(a: &SubmitArgs, p: &Value, api: &str) -> Result<()> {
     let track = p["track"].as_str().unwrap_or("internal");
     let rollout = p["rollout"].as_f64();
@@ -951,7 +967,15 @@ fn android(a: &SubmitArgs, p: &Value, api: &str) -> Result<()> {
     } else {
         "completed"
     });
-    let play = Play::connect(&a.project, p, api)?;
+    // The package is in the file being uploaded: read there, a build Mac's checkout (never
+    // installed, so its app.config can't be read) doesn't have to say it.
+    let mut p = p.clone();
+    if p["applicationId"].is_null()
+        && let Some(id) = artifact_package(&a.path)
+    {
+        p["applicationId"] = Value::String(id);
+    }
+    let play = Play::connect(&a.project, &p, api)?;
     let Play {
         http,
         auth,
@@ -994,7 +1018,7 @@ fn android(a: &SubmitArgs, p: &Value, api: &str) -> Result<()> {
             release["userFraction"] = json!(f);
         }
         play.put_track(&id, track, release)?;
-        play.commit(&id, p)
+        play.commit(&id, &p)
     })();
 
     if result.is_err() {
@@ -1820,6 +1844,15 @@ pub(crate) mod tests {
             ])
             .is_err()
         );
+    }
+
+    #[test]
+    fn an_artifact_that_cant_be_read_says_no_package_rather_than_a_wrong_one() {
+        assert_eq!(
+            artifact_package(Path::new("/no/such/app-release.aab")),
+            None
+        );
+        assert_eq!(artifact_package(Path::new("/no/such/app.apk")), None);
     }
 
     #[test]

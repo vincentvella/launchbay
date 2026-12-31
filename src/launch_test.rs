@@ -302,7 +302,7 @@ fn test_key(home: &Path) -> Result<PathBuf> {
 }
 
 /// The APK's package name, from aapt2 in the newest build-tools.
-fn package_of(apk: &Path) -> Result<String> {
+pub(crate) fn package_of(apk: &Path) -> Result<String> {
     let sdk = ["ANDROID_HOME", "ANDROID_SDK_ROOT"]
         .iter()
         .find_map(|v| std::env::var(v).ok())
