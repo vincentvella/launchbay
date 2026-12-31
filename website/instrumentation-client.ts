@@ -26,6 +26,7 @@ if (location.hostname === "launchbay.build") {
           }
         }
         event.properties.app = "launchbay-site";
+        event.properties.$geoip_disable = true; // PostHog would look up a town from the IP address
       }
       return event;
     },
