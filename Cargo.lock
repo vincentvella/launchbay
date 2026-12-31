@@ -1438,7 +1438,7 @@ dependencies = [
 
 [[package]]
 name = "launchbay"
-version = "0.3.16"
+version = "0.3.17"
 dependencies = [
  "age",
  "anyhow",
