@@ -204,7 +204,7 @@ describe('a running job', () => {
   it('fails when its Mac stops renewing the lease', async () => {
     const { laptop, mini, id } = await running();
     expect((await call(`/v1/runner/jobs/${id}/renew`, { method: 'POST', token: mini })).status).toBe(200);
-    await sleep(300); // past the 200 ms test lease
+    await sleep(2100); // past the 2 s test lease
     // The alarm usually fires on its own by now; run it in case it hasn't.
     await runDurableObjectAlarm(env.QUEUE.getByName('queue'));
     const j = await json<{ status: string; error: string }>(await call(`/v1/jobs/${id}`, { token: laptop }));
