@@ -43,6 +43,7 @@ if $publish && gh release view "v$version" >/dev/null 2>&1; then
   exit 1
 fi
 
+set -a; . "$root/scripts/posthog.env"; set +a
 echo "==> Launchbay $version, signed as \"$identity\""
 (cd "$root/app" && bun run package -- --sign "$identity" --notarize)
 

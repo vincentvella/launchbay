@@ -30,6 +30,7 @@ out="$root/runner/build/signed"
 rm -rf "$out"
 mkdir -p "$out/arm64" "$out/x86_64"
 
+set -a; . "$root/scripts/posthog.env"; set +a
 echo "==> Launchbay Runner $version for Apple silicon: building here"
 (cd "$root/runner" && bun install --frozen-lockfile >/dev/null && bun run package >/dev/null)
 cp -R "$root/runner/build/release/Launchbay Runner.app" "$out/arm64/"

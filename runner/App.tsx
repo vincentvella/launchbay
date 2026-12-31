@@ -8,10 +8,12 @@ import { Dashboard } from './src/components/Dashboard';
 import { ErrorScreen } from './src/components/ErrorScreen';
 import { JoinView } from './src/components/JoinView';
 import { SetUpDaemon } from './src/components/SetUpDaemon';
+import { UsageSetting } from './src/components/UsageSetting';
 import { WaitingView } from './src/components/WaitingView';
 import { useJsUpdate } from './src/useJsUpdate';
 import { useRunner } from './src/useRunner';
 import { useServiceVersion } from './src/useServiceVersion';
+import { useUsage } from './src/usage';
 
 function useNow(): number {
   const [now, setNow] = useState(() => Math.floor(Date.now() / 1000));
@@ -35,6 +37,17 @@ export default function App() {
   }, []);
 
   const joining = status?.joining;
+  const usage = useUsage(
+    connection === 'connecting' || moving
+      ? null
+      : connection === 'down' || !token || !status
+        ? 'set up'
+        : status.queue
+          ? 'dashboard'
+          : joining?.status === 'waiting'
+            ? 'waiting'
+            : 'join',
+  );
   return (
     <ErrorScreen>
       <View className="flex-1 bg-stone-50 dark:bg-stone-950">
@@ -55,6 +68,7 @@ export default function App() {
       ) : (
         <JoinView failed={joining?.status === 'failed' ? joining.error : null} onStarted={refresh} token={token} />
       )}
+      <UsageSetting on={usage.on} onChange={usage.setOn} />
       </View>
     </ErrorScreen>
   );

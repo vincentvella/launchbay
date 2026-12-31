@@ -28,6 +28,7 @@ publish=false
 TAG=runner-js-updates
 OUT=runner/build/updates
 rm -rf "$OUT"
+set -a; . scripts/posthog.env; set +a
 (cd runner && ./node_modules/.bin/react-native publish-update --out build/updates)
 
 if ! $publish; then

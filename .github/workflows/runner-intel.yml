@@ -72,6 +72,7 @@ jobs:
         working-directory: runner
         run: |
           bun install --frozen-lockfile
+          set -a; . ../scripts/posthog.env; set +a
           bun run package
       - name: Save Basalt's build cache
         if: always() && steps.basalt-cache.outputs.cache-hit != 'true'

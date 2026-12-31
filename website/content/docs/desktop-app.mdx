@@ -38,6 +38,25 @@ See [Store listings](/docs/store-listings).
 When a job succeeds or fails, the daemon posts a macOS notification (project, job and what it
 ran), so a long build doesn't need the app open. `launchbay daemon --no-notify` turns that off.
 
+## Anonymous usage and errors
+
+Launchbay and Launchbay Runner count what's used and report errors, through
+[PostHog](https://posthog.com), so we can see what's worth improving. They send:
+
+- when the app is opened or left, and which of its screens is shown
+- that a build, upload, promotion, listing sync or screenshot run was queued from the window, with
+  its platform and, for a build, whether it's a release, for the simulator or submits when done
+- that a Mac was approved to join the queue
+- where in the app's code an error happened, with its message removed unless it's one of React
+  Native's own
+- a random ID made on this Mac, the app's version and the macOS version
+
+They never send an app's name, a path, a profile, a queue's address, keys, logs, release notes or
+anything you type. PostHog is set not to keep your IP address or work out your location from it.
+
+The switch along the bottom of each window turns it off and erases the random ID. The daemon, the
+`launchbay` command and the shared queue send nothing, and neither does an app built from source.
+
 <Callout type="warn" title="The app doesn't start the daemon">
   Launched from Finder, an app gets macOS's bare GUI environment: no Homebrew on PATH and none of
   your `LAUNCHBAY_*` settings, so builds would fail. Instead, its **Set up the daemon** button
