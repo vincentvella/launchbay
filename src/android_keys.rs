@@ -197,12 +197,17 @@ fn random_password() -> Result<String> {
     Ok(bytes.iter().map(|b| format!("{b:02x}")).collect())
 }
 
-/// A new upload keystore, made by the JDK's keytool (Android Studio's, which the build uses).
-pub fn create(project: &Path) -> Result<Keystore> {
-    let keytool = std::env::var_os("JAVA_HOME")
+/// The JDK's keytool: JAVA_HOME's (the service sets it), else whichever is on PATH.
+pub fn keytool() -> PathBuf {
+    std::env::var_os("JAVA_HOME")
         .map(|j| PathBuf::from(j).join("bin/keytool"))
         .filter(|p| p.is_file())
-        .unwrap_or_else(|| PathBuf::from("keytool"));
+        .unwrap_or_else(|| PathBuf::from("keytool"))
+}
+
+/// A new upload keystore, made by the JDK's keytool (Android Studio's, which the build uses).
+pub fn create(project: &Path) -> Result<Keystore> {
+    let keytool = keytool();
     let package =
         crate::submit::app_json(project, "/expo/android/package").unwrap_or_else(|| "app".into());
     let password = random_password()?;
