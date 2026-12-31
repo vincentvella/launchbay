@@ -231,9 +231,19 @@ fn universal_apk(aab: &Path, dir: &Path) -> Result<PathBuf> {
          (`brew install bundletool`); or skip the test with --no-launch-test",
     )?;
     let apks = dir.join("app.apks");
+    let key = test_key(&crate::home())?;
     run_ok(
         Command::new(bundletool)
             .args(["build-apks", "--mode=universal", "--overwrite"])
+            // Signed explicitly: left to itself bundletool signs with ~/.android/debug.keystore,
+            // and on a Mac without one (the mini) it leaves the APK unsigned, which won't install
+            // (INSTALL_PARSE_FAILED_NO_CERTIFICATES).
+            .arg(format!("--ks={}", key.display()))
+            .args([
+                format!("--ks-pass=pass:{TEST_KEY_PASS}"),
+                format!("--ks-key-alias={TEST_KEY_ALIAS}"),
+                format!("--key-pass=pass:{TEST_KEY_PASS}"),
+            ])
             .arg(format!("--bundle={}", aab.display()))
             .arg(format!("--output={}", apks.display())),
         "making a universal APK with bundletool",
@@ -248,6 +258,47 @@ fn universal_apk(aab: &Path, dir: &Path) -> Result<PathBuf> {
         "unpacking the universal APK",
     )?;
     Ok(dir.join("universal.apk"))
+}
+
+/// The launch test's own signing key: throwaway, since the APK only ever goes to the emulator, so
+/// its password is no secret.
+const TEST_KEY_ALIAS: &str = "launchtest";
+const TEST_KEY_PASS: &str = "launchtest";
+
+/// Launchbay's key for signing launch-test APKs, made with keytool the first time.
+fn test_key(home: &Path) -> Result<PathBuf> {
+    let ks = home.join("launch-test.keystore");
+    if ks.is_file() {
+        return Ok(ks);
+    }
+    fs::create_dir_all(home)?;
+    let tmp = home.join("launch-test.keystore.new");
+    let _ = fs::remove_file(&tmp);
+    run_ok(
+        Command::new(crate::android_keys::keytool())
+            .args([
+                "-genkeypair",
+                "-storetype",
+                "PKCS12",
+                "-keyalg",
+                "RSA",
+                "-keysize",
+                "2048",
+            ])
+            .args(["-validity", "10000", "-alias", TEST_KEY_ALIAS])
+            .args(["-dname", "CN=Launchbay launch test"])
+            .args([
+                "-storepass",
+                TEST_KEY_PASS,
+                "-keypass",
+                TEST_KEY_PASS,
+                "-keystore",
+            ])
+            .arg(&tmp),
+        "making the launch test's signing key with keytool",
+    )?;
+    fs::rename(&tmp, &ks)?;
+    Ok(ks)
 }
 
 /// The APK's package name, from aapt2 in the newest build-tools.
@@ -333,6 +384,43 @@ fn install(e: &Emulator, apk: &Path, package: &str) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_launch_test_makes_its_signing_key_once() {
+        if Command::new(crate::android_keys::keytool())
+            .arg("-help")
+            .output()
+            .is_err()
+        {
+            return; // no JDK here
+        }
+        let d = crate::submit::tests::tempdir::Dir::new();
+        let ks = test_key(&d.0).unwrap();
+        let made = fs::metadata(&ks).unwrap().modified().unwrap();
+        assert_eq!(test_key(&d.0).unwrap(), ks);
+        assert_eq!(
+            fs::metadata(&ks).unwrap().modified().unwrap(),
+            made,
+            "made once, then reused"
+        );
+        let list = Command::new(crate::android_keys::keytool())
+            .args([
+                "-list",
+                "-storepass",
+                TEST_KEY_PASS,
+                "-alias",
+                TEST_KEY_ALIAS,
+                "-keystore",
+            ])
+            .arg(&ks)
+            .output()
+            .unwrap();
+        assert!(
+            list.status.success(),
+            "{}",
+            String::from_utf8_lossy(&list.stderr)
+        );
+    }
 
     #[test]
     fn an_ipa_without_its_build_cannot_be_launch_tested() {
