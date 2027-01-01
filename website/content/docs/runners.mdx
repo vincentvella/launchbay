@@ -32,7 +32,9 @@ Each runner tells the queue, every 5 minutes and at start:
 
 - `app:<repo>:<platform>` for each app it builds (`launchbay runner app add`) and each platform
   `runner check` finds ready: for iOS, Xcode and an Apple Distribution certificate; for Android,
-  the SDK and an upload keystore; for an EAS-linked app, an EAS login or an `EXPO_TOKEN` secret.
+  the SDK and an upload keystore; for an EAS-linked app (one with an `eas.json`), an EAS login or
+  an `EXPO_TOKEN` secret that EAS still accepts. EAS itself is asked, at most every ten minutes, so
+  an expired login shows up here instead of as a build without its EAS environment.
 - `upload:ios`, `upload:android` when it holds store credentials.
 - Its lane limits, as how many builds of each platform it takes at once.
 

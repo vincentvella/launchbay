@@ -129,6 +129,48 @@ fn eas_auth(env: &HashMap<String, String>) -> Option<(&'static str, String)> {
 }
 
 /// The app's default Android build credentials' keystore on EAS, if there is one.
+/// Whether EAS takes this Mac's login or EXPO_TOKEN: `Ok(Some(who))` when it names an account,
+/// `Ok(None)` when it doesn't (no login, or one it no longer accepts: an expired session can get
+/// an anonymous answer, not an error). `Err` when EAS couldn't be asked, which says nothing
+/// about the login.
+pub fn eas_whoami(env: &HashMap<String, String>) -> Result<Option<String>> {
+    eas_whoami_at(EAS_GRAPHQL, env)
+}
+
+fn eas_whoami_at(api: &str, env: &HashMap<String, String>) -> Result<Option<String>> {
+    let Some(auth) = eas_auth(env) else {
+        return Ok(None);
+    };
+    let query = "{ meActor { __typename ... on User { username } ... on Robot { firstName } } }";
+    let mut res = crate::submit::agent()
+        .post(api)
+        .header("content-type", "application/json")
+        .header(auth.0, &auth.1)
+        .header(
+            "user-agent",
+            &format!("launchbay/{}", env!("CARGO_PKG_VERSION")),
+        )
+        .send_json(json!({ "query": query }))
+        .context("asking EAS who this Mac is")?;
+    let status = res.status();
+    let body: Value = res.body_mut().read_json().unwrap_or(Value::Null);
+    let me = &body["data"]["meActor"];
+    if status.is_success() && me.is_object() {
+        let name = me["username"]
+            .as_str()
+            .or(me["firstName"].as_str())
+            .unwrap_or("a robot");
+        return Ok(Some(name.to_string()));
+    }
+    let refused = body["errors"]
+        .as_array()
+        .is_some_and(|e| e.iter().any(|e| e["code"] == "AUTHENTICATION_ERROR"));
+    if status.as_u16() == 401 || refused || (status.is_success() && me.is_null()) {
+        return Ok(None);
+    }
+    bail!("EAS answered {status}")
+}
+
 fn eas_keystore(
     auth: &(&str, String),
     project_id: &str,
@@ -449,6 +491,56 @@ mod tests {
         let pulled = pull(&d.0, &HashMap::new()).unwrap();
         println!("pulled: {pulled}, keystore now: {}", has_keystore(&d.0));
         assert_eq!(pulled, has_keystore(&d.0));
+    }
+
+    /// A stand-in EAS answering every request with `status` and `body`.
+    fn fake_eas(status: u16, body: &'static str) -> (String, tokio::runtime::Runtime) {
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        let listener = rt
+            .block_on(tokio::net::TcpListener::bind("127.0.0.1:0"))
+            .unwrap();
+        let url = format!("http://{}/graphql", listener.local_addr().unwrap());
+        let app = axum::Router::new().fallback(move || async move {
+            (axum::http::StatusCode::from_u16(status).unwrap(), body)
+        });
+        rt.spawn(async move { axum::serve(listener, app).await.unwrap() });
+        (url, rt)
+    }
+
+    #[test]
+    fn eas_is_asked_who_this_mac_is_and_only_a_named_account_counts() {
+        let env = HashMap::from([("EXPO_TOKEN".to_string(), "tok".to_string())]);
+        let ask = |status, body| {
+            let (url, _rt) = fake_eas(status, body);
+            eas_whoami_at(&url, &env)
+        };
+        let user = r#"{"data":{"meActor":{"__typename":"User","username":"vincentvella"}}}"#;
+        assert_eq!(ask(200, user).unwrap().as_deref(), Some("vincentvella"));
+        let robot = r#"{"data":{"meActor":{"__typename":"Robot","firstName":"ci"}}}"#;
+        assert_eq!(ask(200, robot).unwrap().as_deref(), Some("ci"));
+        // An expired session can get an anonymous answer rather than an error.
+        assert_eq!(ask(200, r#"{"data":{"meActor":null}}"#).unwrap(), None);
+        assert_eq!(
+            ask(401, r#"{"errors":[{"code":"AUTHENTICATION_ERROR"}]}"#).unwrap(),
+            None
+        );
+        assert_eq!(
+            ask(
+                200,
+                r#"{"errors":[{"code":"AUTHENTICATION_ERROR"}],"data":null}"#
+            )
+            .unwrap(),
+            None
+        );
+        // EAS down says nothing about the login.
+        assert!(ask(503, "unavailable").is_err());
+    }
+
+    /// Against the real EAS with this Mac's own login: `cargo test eas_knows -- --ignored --nocapture`.
+    #[test]
+    #[ignore]
+    fn eas_knows_this_mac() {
+        println!("EAS says: {:?}", eas_whoami(&HashMap::new()));
     }
 
     #[test]
