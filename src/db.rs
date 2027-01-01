@@ -396,6 +396,13 @@ impl Db {
         )
     }
 
+    /// Every folder with listing snapshots.
+    pub fn listing_projects(&self) -> Result<Vec<String>> {
+        let mut s = self.0.prepare("SELECT DISTINCT project FROM listings")?;
+        Ok(s.query_map([], |r| r.get(0))?
+            .collect::<rusqlite::Result<_>>()?)
+    }
+
     /// The newest snapshot of what the store has for a locale: the last pull or push.
     /// Every project with jobs or listing snapshots, most recently used first, minus hidden ones.
     pub fn projects(&self) -> Result<Vec<String>> {

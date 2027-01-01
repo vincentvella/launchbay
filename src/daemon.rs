@@ -1256,11 +1256,21 @@ struct AppQuery {
 /// hidden with `/projects/hide`. Jobs of a gone folder stay in the job list.
 async fn projects(State(d): State<S>) -> ApiResult<Json<Vec<String>>> {
     let all = d.db.lock().unwrap().projects().map_err(ise)?;
-    Ok(Json(
-        all.into_iter()
-            .filter(|p| FsPath::new(p).is_dir())
-            .collect(),
-    ))
+    Ok(Json(one_per_app(all)))
+}
+
+/// Apps, once each, in the order given: a worktree counts as its repo's main checkout, and a
+/// folder that isn't an app (a job can run anywhere) or no longer exists is left out.
+fn one_per_app(paths: Vec<String>) -> Vec<String> {
+    let mut seen = std::collections::HashSet::new();
+    paths
+        .into_iter()
+        .filter(|p| FsPath::new(p).is_dir())
+        .map(|p| crate::runner::main_checkout(FsPath::new(&p)))
+        .filter(|p| crate::runner::looks_like_app(p))
+        .map(|p| p.to_string_lossy().into_owned())
+        .filter(|p| seen.insert(p.clone()))
+        .collect()
 }
 
 #[derive(Deserialize)]
@@ -1280,12 +1290,18 @@ async fn hide_project(State(d): State<S>, Json(h): Json<HideProject>) -> ApiResu
 /// An app's listing snapshots on one platform, newest first.
 async fn listings(State(d): State<S>, Query(q): Query<AppQuery>) -> ApiResult<Json<Vec<Listing>>> {
     let project = canonical(&q.project)?;
-    Ok(Json(
-        d.db.lock()
-            .unwrap()
-            .listings(&project, &q.platform, 500)
-            .map_err(ise)?,
-    ))
+    let app = crate::runner::main_checkout(FsPath::new(&project));
+    let db = d.db.lock().unwrap();
+    // Snapshots saved from any checkout of the app (its worktrees too), newest first.
+    let mut all = Vec::new();
+    for p in db.listing_projects().map_err(ise)? {
+        if p == project || crate::runner::main_checkout(FsPath::new(&p)) == app {
+            all.extend(db.listings(&p, &q.platform, 500).map_err(ise)?);
+        }
+    }
+    all.sort_by_key(|l| std::cmp::Reverse(l.id));
+    all.truncate(500);
+    Ok(Json(all))
 }
 
 #[derive(Deserialize)]
@@ -1657,5 +1673,73 @@ async fn log_loop(d: S, id: i64, mut socket: WebSocket) {
                 return;
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_app_picker_lists_each_app_once_under_its_main_checkout() {
+        let d = crate::submit::tests::tempdir::Dir::new();
+        let root = std::fs::canonicalize(&d.0).unwrap();
+        let (main, slot, not_app) = (root.join("app"), root.join("slot-1"), root.join("scripts"));
+        let git = |dir: &FsPath, args: &[&str]| {
+            let out = std::process::Command::new("git")
+                .arg("-C")
+                .arg(dir)
+                .args(args)
+                .output()
+                .unwrap();
+            assert!(
+                out.status.success(),
+                "git {args:?}: {}",
+                String::from_utf8_lossy(&out.stderr)
+            );
+        };
+        std::fs::create_dir_all(&main).unwrap();
+        std::fs::create_dir_all(&not_app).unwrap();
+        git(&main, &["init", "-q", "-b", "main"]);
+        std::fs::write(main.join("app.json"), "{}").unwrap();
+        git(&main, &["add", "."]);
+        git(
+            &main,
+            &[
+                "-c",
+                "user.name=t",
+                "-c",
+                "user.email=t@example.com",
+                "commit",
+                "-q",
+                "-m",
+                "one",
+            ],
+        );
+        git(
+            &main,
+            &[
+                "worktree",
+                "add",
+                "-q",
+                slot.to_str().unwrap(),
+                "-b",
+                "feature",
+            ],
+        );
+
+        assert_eq!(
+            crate::runner::main_checkout(&slot),
+            main,
+            "a worktree counts as its main checkout"
+        );
+        assert_eq!(crate::runner::main_checkout(&main), main);
+        let s = |p: &FsPath| p.to_string_lossy().into_owned();
+        let listed = one_per_app(vec![s(&slot), s(&main), s(&not_app), s(&root.join("gone"))]);
+        assert_eq!(
+            listed,
+            vec![s(&main)],
+            "once, under the main checkout; no non-apps or missing folders"
+        );
     }
 }

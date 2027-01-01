@@ -918,6 +918,41 @@ pub fn is_worktree(dir: &Path) -> bool {
     }
 }
 
+/// The repo's main checkout of the folder `dir` is (the same subfolder of it) when `dir` is in a
+/// linked worktree, else `dir`. Store listings and the app picker count an app once this way,
+/// not once per velmux slot.
+pub fn main_checkout(dir: &Path) -> PathBuf {
+    if !is_worktree(dir) {
+        return dir.to_path_buf();
+    }
+    let (Ok(top), Ok(common)) = (
+        git(dir, &["rev-parse", "--show-toplevel"]),
+        git(
+            dir,
+            &["rev-parse", "--path-format=absolute", "--git-common-dir"],
+        ),
+    ) else {
+        return dir.to_path_buf();
+    };
+    let common = PathBuf::from(common);
+    let (Some(repo), true) = (common.parent(), common.file_name() == Some(".git".as_ref())) else {
+        return dir.to_path_buf(); // a bare repo's worktree: no main checkout to point at
+    };
+    let here = fs::canonicalize(dir).unwrap_or_else(|_| dir.to_path_buf());
+    let rel = here.strip_prefix(&top).unwrap_or(Path::new(""));
+    // Not join(""), which leaves a trailing slash: the same folder, but not the same string.
+    let main = if rel.as_os_str().is_empty() {
+        repo.to_path_buf()
+    } else {
+        repo.join(rel)
+    };
+    if main.is_dir() {
+        main
+    } else {
+        dir.to_path_buf()
+    }
+}
+
 fn git(dir: &Path, args: &[&str]) -> Result<String> {
     let out = Command::new("git").arg("-C").arg(dir).args(args).output()?;
     if !out.status.success() {
