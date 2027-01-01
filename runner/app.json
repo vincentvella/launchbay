@@ -2,7 +2,7 @@
   "expo": {
     "name": "Launchbay Runner",
     "slug": "launchbay-runner",
-    "version": "0.3.17",
+    "version": "0.3.18",
     "icon": "./assets/icon.png",
     "userInterfaceStyle": "automatic",
     "ios": {
