@@ -1,0 +1,29 @@
+{
+  "skillOverrides": {
+    "agents-sdk": "on",
+    "artifacts": "on",
+    "basin": "on",
+    "cf-cli": "on",
+    "cloudflare-app-bootstrap": "on",
+    "cloudflare-email-service": "on",
+    "cloudflare-one-migrations": "on",
+    "cloudflare-one": "on",
+    "cloudflare": "on",
+    "durable-objects": "on",
+    "flagship": "on",
+    "frameworks-on-cloudflare": "on",
+    "gateway-workers": "on",
+    "k2": "on",
+    "nextjs-on-cloudflare": "on",
+    "programmable-flow-protection": "on",
+    "sandbox-migrate-to-next": "on",
+    "sandbox-next": "on",
+    "sandbox-sdk": "on",
+    "sandbox-stable": "on",
+    "turnstile-spin": "on",
+    "workers-best-practices": "on",
+    "workers-development": "on",
+    "workers-profiling": "on",
+    "wrangler": "on"
+  }
+}
