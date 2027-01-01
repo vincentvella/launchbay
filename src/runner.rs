@@ -1235,17 +1235,62 @@ pub fn issues(home: &Path, project: &Path, platform: &str) -> Vec<(&'static str,
             }
         }
     }
-    let linked = crate::submit::app_json(project, "/expo/extra/eas/projectId").is_some();
-    let has_token = crate::secrets::names(home, project)
-        .map(|n| n.iter().any(|n| n == "EXPO_TOKEN"))
-        .unwrap_or(false);
-    if linked && !has_token && !expo_logged_in() {
-        missing.push((
-            "eas",
-            "not logged in to EAS (`eas login`, or `launchbay secret set EXPO_TOKEN`)".into(),
-        ));
+    // An app.config can't be read without node_modules, which a build Mac's checkout never has,
+    // so eas.json alone counts as linked (the mini's caliburr was never checked otherwise).
+    let linked = crate::submit::app_json(project, "/expo/extra/eas/projectId").is_some()
+        || project.join("eas.json").is_file();
+    if linked && let Some(why) = eas_refused(home, project) {
+        missing.push(("eas", why));
     }
     missing
+}
+
+/// Why EAS won't take this app's login, if it won't: asked of EAS itself, since a login file
+/// can outlive its session (the mini's did, and its builds went out without the EAS
+/// environment). Nothing when EAS can't be reached, which says nothing about the login.
+fn eas_refused(home: &Path, project: &Path) -> Option<String> {
+    use std::collections::HashMap;
+    use std::sync::Mutex;
+    use std::time::Instant;
+    // Readiness runs at every capabilities report; EAS is asked once in ten minutes per login.
+    static SEEN: Mutex<Option<HashMap<String, (Instant, bool)>>> = Mutex::new(None);
+    let env: HashMap<String, String> = crate::secrets::values(home, project)
+        .unwrap_or_default()
+        .into_iter()
+        .filter(|(k, _)| k == "EXPO_TOKEN")
+        .collect();
+    let token = env.contains_key("EXPO_TOKEN") || std::env::var_os("EXPO_TOKEN").is_some();
+    let key = env.get("EXPO_TOKEN").cloned().unwrap_or_else(|| {
+        let home = std::env::var("HOME").unwrap_or_default();
+        fs::read_to_string(PathBuf::from(home).join(".expo/state.json")).unwrap_or_default()
+    });
+    let cached = SEEN
+        .lock()
+        .unwrap()
+        .as_ref()
+        .and_then(|m| m.get(&key).copied())
+        .filter(|(at, _)| at.elapsed() < Duration::from_secs(600));
+    let ok = match cached {
+        Some((_, ok)) => ok,
+        None => {
+            let ok = match crate::android_keys::eas_whoami(&env) {
+                Ok(who) => who.is_some(),
+                Err(_) => return None,
+            };
+            SEEN.lock()
+                .unwrap()
+                .get_or_insert_default()
+                .insert(key, (Instant::now(), ok));
+            ok
+        }
+    };
+    (!ok).then(|| {
+        if token {
+            "EAS refuses the EXPO_TOKEN secret (expired or revoked?): make a new one and `launchbay secret set EXPO_TOKEN`".into()
+        } else {
+            "not logged in to EAS, or its login has expired (`eas login`, or `launchbay secret set EXPO_TOKEN`)".into()
+        }
+    })
 }
 
 fn android_keystore(project: &Path) -> bool {
@@ -1262,16 +1307,6 @@ fn android_keystore(project: &Path) -> bool {
     v["android"]["keystore"]["keystorePath"]
         .as_str()
         .is_some_and(|p| project.join(p).is_file())
-}
-
-fn expo_logged_in() -> bool {
-    let Some(home) = std::env::var_os("HOME") else {
-        return false;
-    };
-    fs::read_to_string(PathBuf::from(home).join(".expo/state.json"))
-        .ok()
-        .and_then(|t| serde_json::from_str::<Value>(&t).ok())
-        .is_some_and(|v| !v["auth"].is_null())
 }
 
 /// What this Mac tells the queue: `app:<key>:<platform>` for each app and platform it can build,
